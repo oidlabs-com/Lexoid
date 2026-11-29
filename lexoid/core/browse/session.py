@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from loguru import logger
 from playwright.async_api import Error as _PlaywrightError
+from pydantic import ValidationError
 
 try:
     from patchright.async_api import Error as _PatchrightError
@@ -921,6 +922,7 @@ class GhostBrowserSession(AbstractAsyncContextManager):
         snapshot_id = f"snapshot-{uuid4().hex}"
         refs = []
         handles: dict[str, Any] = {}
+        invalid_count = 0
         for entry in entries:
             if (
                 not entry.get("visible", True)
@@ -936,8 +938,8 @@ class GhostBrowserSession(AbstractAsyncContextManager):
             )
             if handle is None:
                 continue
-            refs.append(
-                ElementRef(
+            try:
+                element = ElementRef(
                     ref=ref,
                     snapshot_id=snapshot_id,
                     tab_id=tab_id,
@@ -965,8 +967,18 @@ class GhostBrowserSession(AbstractAsyncContextManager):
                     field_context=entry.get("field_context"),
                     in_modal=bool(entry.get("in_modal", False)),
                 )
-            )
+            except ValidationError:
+                # One odd page element (e.g. parked offscreen) must not abort the snapshot.
+                invalid_count += 1
+                continue
+            refs.append(element)
             handles[ref] = handle
+        if invalid_count:
+            logger.debug(
+                "Skipped {} snapshot element(s) that failed validation on tab {}",
+                invalid_count,
+                tab_id,
+            )
         digest = hashlib.sha256(repr(entries).encode("utf-8")).hexdigest()
         viewport = await page.evaluate(_SNAPSHOT_STATE_JS)
         snapshot = BrowserSnapshot(

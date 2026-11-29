@@ -501,6 +501,26 @@ class _FakeSnapshotLocator:
         return 0
 
 
+class _ExtremeGeometryLocator(_FakeSnapshotLocator):
+    async def evaluate_all(self, script: str) -> list[dict[str, object]]:
+        entries = await super().evaluate_all(script)
+        entries.append(
+            {
+                "index": 2,
+                "role": "button",
+                "name": "Offscreen control",
+                "tag": "button",
+                "bbox_x": -9_999_983,
+                "bbox_y": -9_999_951,
+                "bbox_width": 120,
+                "bbox_height": 32,
+                "visible": True,
+                "enabled": True,
+            }
+        )
+        return entries
+
+
 class _FakePasswordLocator(_FakeSnapshotLocator):
     async def evaluate_all(self, script: str) -> list[dict[str, object]]:
         assert "getBoundingClientRect" in script
@@ -607,6 +627,16 @@ class _FakePasswordPage(_FakeSnapshotPage):
         return _FakePasswordLocator(self.handles)
 
 
+class _ExtremeGeometryPage(_FakeSnapshotPage):
+    def __init__(self) -> None:
+        super().__init__()
+        self.handles.append(_FakeSnapshotHandle())
+
+    def locator(self, selector: str) -> _ExtremeGeometryLocator:
+        assert selector == "button, a, input, select, textarea, [role]"
+        return _ExtremeGeometryLocator(self.handles)
+
+
 @pytest.mark.asyncio
 async def test_snapshot_excludes_hidden_controls_and_executes_captured_handle():
     session = GhostBrowserSession(GhostConfig.from_kwargs(True))
@@ -637,6 +667,18 @@ async def test_snapshot_excludes_hidden_controls_and_executes_captured_handle():
     assert result.success is True
     assert page.handles[0].clicked is False
     assert page.handles[1].clicked is True
+
+
+@pytest.mark.asyncio
+async def test_snapshot_skips_element_with_extreme_coordinates():
+    session = GhostBrowserSession(GhostConfig.from_kwargs(True))
+    page = _ExtremeGeometryPage()
+    session._owned_pages["tab-1"] = page
+    session._revisions["tab-1"] = 0
+
+    snapshot = await session.snapshot("tab-1")
+
+    assert [element.ref for element in snapshot.elements] == ["e1"]
 
 
 @pytest.mark.asyncio
@@ -749,6 +791,8 @@ async def test_type_clicks_clears_existing_value_and_types_per_key(
 
     assert result.success is True
     assert page.handles[1].clicked is True
+
+
 @pytest.mark.asyncio
 async def test_type_keys_uses_key_hold_and_word_boundary_pause(monkeypatch):
     sleeps: list[float] = []
