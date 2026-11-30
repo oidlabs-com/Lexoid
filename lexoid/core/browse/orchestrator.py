@@ -24,7 +24,11 @@ from lexoid.core.browse.events import (
 )
 from lexoid.core.browse.evidence import validated_claims, verify_constraints
 from lexoid.core.browse.model_provider import ChatClient
-from lexoid.core.browse.policy import is_allowed_url
+from lexoid.core.browse.policy import (
+    SEARCH_PROVIDER_HOSTS,
+    is_allowed_url,
+    normalize_domain,
+)
 from lexoid.core.browse.profiles import find_profile
 from lexoid.core.browse.schemas import (
     BlockedSource,
@@ -55,6 +59,8 @@ from loguru import logger
 
 HtmlFetcher = Callable[[str, GhostConfig], tuple[str | None, dict[str, int]]]
 _MAX_CONSECUTIVE_BLOCKED_INVESTIGATIONS = 2
+# Follow-ups one site may take before a multi-site task must move on.
+_MAX_FOLLOWUPS_PER_SOURCE = 4
 
 
 def _add_usage(left: BrowseUsage, right: BrowseUsage) -> BrowseUsage:
@@ -93,6 +99,7 @@ def _assessor_context(
         "attempted_objectives": list(attempted_objectives),
         "navigator_report": toolset.outcome_evidence,
         "blocked_sources": list(toolset.blocked_sources),
+        "capped_sources": sorted(toolset.capped_sources),
     }
 
 
@@ -617,6 +624,15 @@ async def run_task(
                     capture_outcome = navigation_outcome
                     consecutive_blocked = 0
                     blocked_objectives: set[str] = set()
+                    attempted_objective_keys: set[str] = set()
+                    followups_by_source: dict[str, int] = {}
+                    seed_sources = {
+                        toolset.source_domain(seed)
+                        for seed in task.seed_urls
+                        + [item.url for item in task.inferred_seeds]
+                        if normalize_domain(seed) not in SEARCH_PROVIDER_HOSTS
+                    }
+                    multi_site = len(seed_sources) > 1
                     captured_tab_urls: dict[str, str] = {}
                     for index in range(max_iterations):
                         if not await toolset.ensure_live_tab():
@@ -749,12 +765,16 @@ async def run_task(
                             objective_key = " ".join(
                                 assessment.objective.lower().split()
                             )
-                            if objective_key in blocked_objectives:
+                            if objective_key in attempted_objective_keys:
                                 warnings.append(
-                                    "Assessor repeated an objective that was already "
-                                    "blocked; stopping."
+                                    "Assessor repeated an investigation objective; "
+                                    "stopping further follow-up."
                                 )
-                                stop_reason = "blocked"
+                                stop_reason = (
+                                    "blocked"
+                                    if objective_key in blocked_objectives
+                                    else "no_next_action"
+                                )
                                 break
                             blocked_before = set(toolset.blocked_sources)
                             if hasattr(session, "list_tabs"):
@@ -777,6 +797,37 @@ async def run_task(
                             )
                             agent_usage = _add_usage(agent_usage, investigate_usage)
                             capture_outcome = investigate_outcome
+                            if multi_site:
+                                try:
+                                    landed = (await session.tab(toolset.tab_id)).url
+                                except (TabGoneError, *BrowserDriverError):
+                                    landed = ""
+                                source = toolset.source_domain(landed) if landed else ""
+                                if (
+                                    source
+                                    and normalize_domain(landed)
+                                    not in SEARCH_PROVIDER_HOSTS
+                                ):
+                                    followups_by_source[source] = (
+                                        followups_by_source.get(source, 0) + 1
+                                    )
+                                    if (
+                                        followups_by_source[source]
+                                        >= _MAX_FOLLOWUPS_PER_SOURCE
+                                        and source not in toolset.capped_sources
+                                    ):
+                                        toolset.capped_sources.add(source)
+                                        warnings.append(
+                                            f"Follow-up budget for {source} used; "
+                                            "moving on to other requested sites."
+                                        )
+                            # A run cut off by its action budget may resume the same objective.
+                            if not (
+                                toolset.step_limit_reached
+                                or investigate_outcome
+                                is NavigationOutcome.BUDGET_EXHAUSTED
+                            ):
+                                attempted_objective_keys.add(objective_key)
                             attempted_objectives.append(
                                 f"{assessment.objective} -> {investigate_outcome.value}"
                             )
