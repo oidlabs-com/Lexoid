@@ -1889,25 +1889,40 @@ async def test_leave_blocked_tab_switches_to_unblocked_allowlisted_tab():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "scenario,expected_objectives,expected_blocked,warning",
+    "scenario,expected_objectives,expected_blocked,expected_stop,warning",
     [
         (
             "continue",
             [None, "Check B", "Check A detail"],
             ["b.test"],
+            "blocked",
             "skipping that source",
         ),
         (
             "cap",
             [None, "Check B", "Check C"],
             ["b.test", "c.test"],
+            "blocked",
             "continuing with evidence captured so far",
         ),
-        ("repeat", [None, "Check B"], ["b.test"], "already blocked"),
+        (
+            "repeat",
+            [None, "Check B"],
+            ["b.test"],
+            "blocked",
+            "repeated an investigation objective",
+        ),
+        (
+            "repeat_success",
+            [None, "Check A detail"],
+            [],
+            "no_next_action",
+            "repeated an investigation objective",
+        ),
     ],
 )
 async def test_blocked_source_does_not_end_multi_site_task(
-    monkeypatch, scenario, expected_objectives, expected_blocked, warning
+    monkeypatch, scenario, expected_objectives, expected_blocked, expected_stop, warning
 ):
     from lexoid.core.browse import orchestrator
     from lexoid.core.browse.schemas import EvidenceAssessment, PageArtifact
@@ -1972,6 +1987,7 @@ async def test_blocked_source_does_not_end_multi_site_task(
         "continue": ["Check B", "Check A detail", None],
         "cap": ["Check B", "Check C", "Check A detail"],
         "repeat": ["Check B", "Check B"],
+        "repeat_success": ["Check A detail", "Check A detail"],
     }[scenario]
     seen_blocked: list[list[str]] = []
 
@@ -2006,11 +2022,105 @@ async def test_blocked_source_does_not_end_multi_site_task(
     assert [
         source.domain for source in task_result.coverage.blocked_sources
     ] == expected_blocked
-    assert task_result.coverage.stop_reason == "blocked"
+    assert task_result.coverage.stop_reason == expected_stop
     assert task_result.status is BrowseTerminalState.LIMIT_REACHED
-    assert seen_blocked[0] == [] and seen_blocked[1] == ["b.test"]
+    assert seen_blocked[0] == []
+    assert seen_blocked[1] == (["b.test"] if expected_blocked else [])
     assert any(warning in w for w in result.warnings)
-    assert any("Source b.test was not covered" in w for w in result.warnings)
+    assert any("Source b.test was not covered" in w for w in result.warnings) is bool(
+        expected_blocked
+    )
+
+
+@pytest.mark.asyncio
+async def test_multi_site_follow_ups_are_capped_per_source(monkeypatch):
+    from lexoid.core.browse import orchestrator
+    from lexoid.core.browse.schemas import EvidenceAssessment, PageArtifact
+
+    class _Session(_FinalTabsMixin):
+        current_url = "https://a.test/"
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+        async def open_page(self, url):
+            return await self.tab("tab-1")
+
+        async def tab(self, tab_id):
+            return OpenTab(tab_id=tab_id, target_id="t1", url=self.current_url)
+
+        async def settle(self, tab_id):
+            return None
+
+    session = _Session()
+    monkeypatch.setattr(orchestrator, "GhostBrowserSession", lambda cfg: session)
+
+    async def observe(self):
+        return "{}"
+
+    monkeypatch.setattr(orchestrator.BrowserToolset, "observe", observe)
+    objectives: list[str | None] = []
+    toolsets = []
+
+    async def navigate(_client, toolset, *_args, objective=None, **_kwargs):
+        objectives.append(objective)
+        toolsets.append(toolset)
+        toolset.begin_run()
+        toolset.action_count += 1
+        toolset.successful_action_count += 1
+        if objective:
+            session.current_url = f"https://b.test/{objective}"
+        return NavigationOutcome.RESULTS_READY, BrowseUsage()
+
+    monkeypatch.setattr(orchestrator, "navigate_with_tools", navigate)
+
+    async def capture(_session, tab_id, index, _max_chars):
+        return PageArtifact(
+            artifact_id=f"artifact-{index}",
+            url=session.current_url,
+            tab_id=tab_id,
+            content_hash=f"hash-{index}",
+            text=f"Page {index}",
+        )
+
+    monkeypatch.setattr(orchestrator, "capture_page", capture)
+    seen_capped: list[list[str]] = []
+
+    async def assess(_client, _task, _artifact, *_args, prior_context, **_kwargs):
+        seen_capped.append(prior_context["capped_sources"])
+        round_number = len(seen_capped)
+        return (
+            EvidenceAssessment(
+                answerability="partial",
+                next_action="investigate" if round_number <= 4 else "stop",
+                objective=f"b{round_number}" if round_number <= 4 else "",
+            ),
+            [],
+            BrowseUsage(),
+        )
+
+    monkeypatch.setattr(orchestrator, "assess_page", assess)
+    task = BrowseTask(
+        seed_urls=["https://a.test/", "https://b.test/"],
+        subject="Compare items across sites",
+        allowed_domains=["a.test", "b.test"],
+        limits=BrowseLimits(max_steps=20, max_pages=10),
+        retain_final_page=False,
+    )
+
+    result = await orchestrator.run_task(
+        task, navigator_client=object(), assessor_client=object()
+    )
+
+    assert objectives == [None, "b1", "b2", "b3", "b4"]
+    assert seen_capped[:4] == [[], [], [], []]
+    assert seen_capped[4] == ["b.test"]
+    assert any("Follow-up budget for b.test" in w for w in result.warnings)
+    refused = json.loads(await toolsets[-1].navigate("https://b.test/other"))
+    assert refused["error_code"] == BrowseErrorCode.SOURCE_BLOCKED.value
 
 
 @pytest.mark.asyncio

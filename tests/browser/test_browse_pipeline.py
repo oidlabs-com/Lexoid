@@ -556,6 +556,8 @@ async def test_assessor_receives_existing_claim_and_attempt_context(monkeypatch)
         subject="Korean BBQ properties",
         allowed_domains=["example.test"],
     )
+    task.strategy.approach = ["Review qualified property listings"]
+    task.completion_criteria = ["Compare three listings with verified size"]
     prior = EvidenceClaim(
         claim_id="claim-3",
         text="Listing A is 5,200 SF.",
@@ -593,6 +595,10 @@ async def test_assessor_receives_existing_claim_and_attempt_context(monkeypatch)
     assert payload["captured_urls"] == [prior.source_url, artifact.url]
     assert payload["attempted_objectives"] == ["Inspect Listing A -> results_ready"]
     assert payload["navigator_report"] == "Searched unquoted: NVIDIA H200"
+    assert payload["task"]["approach"] == ["Review qualified property listings"]
+    assert payload["task"]["completion_criteria"] == [
+        "Compare three listings with verified size"
+    ]
     assert payload["next_claim_id"] == "claim-4"
     assert claims[0].claim_id == "claim-4"
     assert assessment.candidates[0].criteria_support[0].claim_ids == ["claim-4"]
