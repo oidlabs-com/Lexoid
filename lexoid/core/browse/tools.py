@@ -156,6 +156,8 @@ class BrowserToolset:
         # Sources that stopped access, keyed by allowlist domain; never cleared by
         # progress on another source.
         self.blocked_sources: dict[str, BlockedSource] = {}
+        # Sources whose follow-up budget is spent in a multi-site task.
+        self.capped_sources: set[str] = set()
 
     def source_domain(self, url: str) -> str:
         """Return the allowlist domain covering a URL, else its bare host."""
@@ -194,6 +196,12 @@ class BrowserToolset:
         """Return whether a URL belongs to a source that already blocked access."""
         return bool(self.blocked_sources) and is_allowed_url(
             url, list(self.blocked_sources)
+        )
+
+    def is_capped_url(self, url: str) -> bool:
+        """Return whether a URL belongs to a source whose follow-up budget is spent."""
+        return bool(self.capped_sources) and is_allowed_url(
+            url, list(self.capped_sources)
         )
 
     def has_unblocked_source(self) -> bool:
@@ -468,12 +476,16 @@ class BrowserToolset:
         """Navigate to an allowlisted URL only."""
         if self.is_blocked_url(url):
             return self._blocked_source_json(url)
+        if self.is_capped_url(url):
+            return self._capped_source_json(url)
         return await self._run(BrowserAction(kind="navigate", url=url))
 
     async def open_tab(self, url: str) -> str:
         """Open an allowlisted HTTPS URL in a new tab and switch to it."""
         if self.is_blocked_url(url):
             return self._blocked_source_json(url)
+        if self.is_capped_url(url):
+            return self._capped_source_json(url)
         tabs = await self._session.list_tabs()
         existing = next(
             (t for t in tabs if t.url.split("#")[0] == url.split("#")[0]), None
@@ -501,6 +513,17 @@ class BrowserToolset:
             }
         )
 
+    def _capped_source_json(self, url: str) -> str:
+        domain = self.source_domain(url)
+        return json.dumps(
+            {
+                "success": False,
+                "error_code": BrowseErrorCode.SOURCE_BLOCKED.value,
+                "outcome": f"The follow-up budget for {domain} is used up; continue "
+                "with other requested sites that still lack evidence.",
+            }
+        )
+
     async def ensure_live_tab(self) -> bool:
         """Move off a closed or crashed active tab; return whether a live tab remains."""
         if self._quarantined:
@@ -514,18 +537,22 @@ class BrowserToolset:
             return not self._quarantined
 
     async def leave_blocked_tab(self) -> None:
-        """Switch off a blocked source's tab to an open, unblocked allowlisted tab."""
+        """Switch off a blocked or capped source's tab to another allowlisted tab."""
         if self._quarantined:
             return
+
+        def avoided(url: str) -> bool:
+            return self.is_blocked_url(url) or self.is_capped_url(url)
+
         try:
-            if not self.is_blocked_url(await self._get_tab_url(self._tab_id)):
+            if not avoided(await self._get_tab_url(self._tab_id)):
                 return
         except TabGoneError:
             pass
         for tab in await self._session.list_tabs():
-            if is_allowed_url(
-                tab.url, self._task.allowed_domains
-            ) and not self.is_blocked_url(tab.url):
+            if is_allowed_url(tab.url, self._task.allowed_domains) and not avoided(
+                tab.url
+            ):
                 await self._activate(tab.tab_id)
                 self._snapshot = None
                 return
