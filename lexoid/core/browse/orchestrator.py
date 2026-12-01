@@ -16,7 +16,7 @@ from lexoid.core.browse.agents import (
     navigate_with_tools,
     synthesize_answer,
 )
-from lexoid.core.browse.collector import capture_page
+from lexoid.core.browse.collector import CaptureUnstableError, capture_page
 from lexoid.core.browse.events import (
     BrowseEventListener,
     BrowseEventPublisher,
@@ -101,6 +101,19 @@ def _assessor_context(
         "blocked_sources": list(toolset.blocked_sources),
         "capped_sources": sorted(toolset.capped_sources),
     }
+
+
+def _artifact_permitted(artifact: PageArtifact, task: BrowseTask) -> bool:
+    """Return whether a captured page's own URL is still on the task allowlist."""
+    if is_allowed_url(artifact.url, task.allowed_domains):
+        return True
+    logger.debug(
+        "Browse task {} discarded capture of tab {}: URL {} is not permitted",
+        task.task_id,
+        artifact.tab_id,
+        artifact.url,
+    )
+    return False
 
 
 async def _assess_artifact(
@@ -674,17 +687,33 @@ async def run_task(
                             try:
                                 if not is_active:
                                     await session.settle(target.tab_id)
+                                    settled_url = (await session.tab(target.tab_id)).url
+                                    if not is_allowed_url(
+                                        settled_url, task.allowed_domains
+                                    ):
+                                        logger.debug(
+                                            "Browse task {} skipped background tab {}: redirected to {}",
+                                            task.task_id,
+                                            target.tab_id,
+                                            settled_url,
+                                        )
+                                        continue
                                 artifact = await capture_page(
                                     session,
                                     target.tab_id,
                                     len(artifacts) + 1,
                                     task.limits.max_artifact_chars,
                                 )
+                            except CaptureUnstableError:
+                                continue
                             except (TabGoneError, *BrowserDriverError):
                                 if is_active:
                                     raise
                                 continue
-                            captured_tab_urls[target.tab_id] = target.url
+                            # Capture may still observe a redirect after the URL check.
+                            if not _artifact_permitted(artifact, task):
+                                continue
+                            captured_tab_urls[target.tab_id] = artifact.url
                             # A repeated page means capture stopped progressing, not
                             # that it finished.
                             if artifact.content_hash in seen_hashes:
@@ -920,13 +949,24 @@ async def run_task(
                         continue
                     try:
                         await session.settle(tab.tab_id)
+                        settled_url = (await session.tab(tab.tab_id)).url
+                        if not is_allowed_url(settled_url, task.allowed_domains):
+                            logger.debug(
+                                "Browse task {} skipped background tab {}: redirected to {}",
+                                task.task_id,
+                                tab.tab_id,
+                                settled_url,
+                            )
+                            continue
                         artifact = await capture_page(
                             session,
                             tab.tab_id,
                             len(artifacts) + 1,
                             task.limits.max_artifact_chars,
                         )
-                    except (TabGoneError, *BrowserDriverError):
+                    except (CaptureUnstableError, TabGoneError, *BrowserDriverError):
+                        continue
+                    if not _artifact_permitted(artifact, task):
                         continue
                     if artifact.content_hash in seen_hashes:
                         continue

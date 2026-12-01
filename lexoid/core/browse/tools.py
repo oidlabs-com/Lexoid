@@ -548,7 +548,9 @@ class BrowserToolset:
             if not avoided(await self._get_tab_url(self._tab_id)):
                 return
         except TabGoneError:
-            pass
+            logger.warning(
+                "Active tab {} is gone while trying to leave blocked tab", self._tab_id
+            )
         for tab in await self._session.list_tabs():
             if is_allowed_url(tab.url, self._task.allowed_domains) and not avoided(
                 tab.url

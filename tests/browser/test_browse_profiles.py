@@ -2033,6 +2033,76 @@ async def test_blocked_source_does_not_end_multi_site_task(
 
 
 @pytest.mark.asyncio
+async def test_background_tab_redirected_during_settle_is_not_captured(monkeypatch):
+    from lexoid.core.browse import orchestrator
+    from lexoid.core.browse.schemas import EvidenceAssessment
+
+    class _Session(_FinalTabsMixin):
+        urls = {"tab-1": "https://a.test/", "tab-2": "https://a.test/item"}
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+        async def open_page(self, url):
+            return await self.tab("tab-1")
+
+        async def tab(self, tab_id):
+            return OpenTab(tab_id=tab_id, target_id=tab_id, url=self.urls[tab_id])
+
+        async def list_tabs(self):
+            return [await self.tab(tab_id) for tab_id in self.urls]
+
+        async def settle(self, tab_id):
+            if tab_id == "tab-2":
+                self.urls["tab-2"] = "https://evil.test/landing"
+
+        async def content(self, tab_id):
+            content_reads.append(self.urls[tab_id])
+            return f"<html><body>{self.urls[tab_id]}</body></html>"
+
+        async def media_state(self, tab_id):
+            return None
+
+    content_reads: list[str] = []
+    monkeypatch.setattr(orchestrator, "GhostBrowserSession", lambda cfg: _Session())
+
+    async def observe(self):
+        return "{}"
+
+    monkeypatch.setattr(orchestrator.BrowserToolset, "observe", observe)
+
+    async def navigate(_client, toolset, *_args, **_kwargs):
+        toolset.begin_run()
+        return NavigationOutcome.RESULTS_READY, BrowseUsage()
+
+    monkeypatch.setattr(orchestrator, "navigate_with_tools", navigate)
+    assessed: list[str] = []
+
+    async def assess(_client, _task, artifact, *_args, **_kwargs):
+        assessed.append(artifact.url)
+        return EvidenceAssessment(answerability="partial"), [], BrowseUsage()
+
+    monkeypatch.setattr(orchestrator, "assess_page", assess)
+    task = BrowseTask(
+        seed_urls=["https://a.test/"],
+        subject="Item details",
+        allowed_domains=["a.test"],
+        retain_final_page=False,
+    )
+
+    result = await orchestrator.run_task(
+        task, navigator_client=object(), assessor_client=object()
+    )
+
+    assert content_reads == ["https://a.test/"]
+    assert assessed == ["https://a.test/"]
+    assert [a.url for a in result.task_results[0].artifacts] == ["https://a.test/"]
+
+
+@pytest.mark.asyncio
 async def test_multi_site_follow_ups_are_capped_per_source(monkeypatch):
     from lexoid.core.browse import orchestrator
     from lexoid.core.browse.schemas import EvidenceAssessment, PageArtifact
