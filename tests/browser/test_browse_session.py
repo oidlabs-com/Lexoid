@@ -5,6 +5,7 @@ import json
 import pytest
 from lexoid.core.browse import session as browse_session
 from lexoid.core.browse.schemas import (
+    BrowseErrorCode,
     BrowserAction,
     BrowserActionResult,
     BrowseTask,
@@ -1101,6 +1102,36 @@ async def test_crashed_tab_is_treated_as_gone():
     assert await session.list_tabs() == []
     await session.cleanup()
     assert page.closed is True
+
+
+@pytest.mark.asyncio
+async def test_execute_crash_during_settle_returns_tab_gone():
+    class _CrashOnSettlePage(_FakeSnapshotPage):
+        def __init__(self) -> None:
+            super().__init__()
+            self.handlers: dict[str, object] = {}
+
+        def on(self, event: str, handler) -> None:
+            self.handlers[event] = handler
+
+        async def evaluate(self, script: str, *args: object) -> object:
+            if "MutationObserver" in script:
+                crash = self.handlers["crash"]
+                crash(self)
+            return await super().evaluate(script, *args)
+
+    session = GhostBrowserSession(GhostConfig.from_kwargs(True))
+    page = _CrashOnSettlePage()
+    tab_id = session._register_page(page)
+    snapshot = await session.snapshot(tab_id)
+
+    result = await session.execute(
+        BrowserAction(kind="click", snapshot_id=snapshot.snapshot_id, ref="e1")
+    )
+
+    assert result.success is False
+    assert result.error_code is BrowseErrorCode.TAB_GONE
+    assert tab_id not in session._revisions
 
 
 @pytest.mark.asyncio

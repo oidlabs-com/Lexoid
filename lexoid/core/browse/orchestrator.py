@@ -1060,9 +1060,25 @@ async def run_task(
                             )
                             if listing_tab_id is not None:
                                 await toolset.activate_tab(listing_tab_id)
-                        if not await session.advance_to_next_result_page(
-                            toolset.tab_id
-                        ):
+                        try:
+                            advanced = await session.advance_to_next_result_page(
+                                toolset.tab_id
+                            )
+                        except (TabGoneError, *BrowserDriverError) as error:
+                            logger.debug(
+                                "Browse task {} pagination failed on tab {}: {}",
+                                task.task_id,
+                                toolset.tab_id,
+                                type(error).__name__,
+                            )
+                            # The next round's ensure_live_tab moves to a live tab.
+                            warnings.append(
+                                "Could not open the next results page "
+                                f"({type(error).__name__}); continuing with "
+                                "other open tabs."
+                            )
+                            continue
+                        if not advanced:
                             stop_reason = "no_next_action"
                             break
 
@@ -1346,7 +1362,8 @@ async def run_task(
             "Browse task {} validated {} evidence claims", task.task_id, len(claims)
         )
     if verification_provider is not None:
-        stop_reason = "verification_required"
+        if stop_reason != "sufficient":
+            stop_reason = "verification_required"
         warnings.append(
             f"The site required {verification_provider} human verification that was "
             "not completed; the requested lookup was not verified."

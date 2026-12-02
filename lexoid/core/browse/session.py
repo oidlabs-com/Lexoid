@@ -27,6 +27,7 @@ except ImportError:
     BrowserDriverError = (_PlaywrightError,)
 
 from lexoid.core.browse.schemas import (
+    BrowseErrorCode,
     BrowserAction,
     BrowserActionResult,
     BrowserSnapshot,
@@ -598,6 +599,14 @@ class GhostBrowserSession(AbstractAsyncContextManager):
             self._crashed_pages.append(page)
             logger.warning("Browser tab {} crashed; treating it as closed", tab_id)
 
+    def _bump_revision(self, tab_id: str) -> bool:
+        """Increment a live tab revision; return False if an await removed the tab."""
+        revision = self._revisions.get(tab_id)
+        if revision is None:
+            return False
+        self._revisions[tab_id] = revision + 1
+        return True
+
     async def open_page(self, url: str) -> OpenTab:
         """Open and navigate a page without adopting user tabs."""
         if (
@@ -780,7 +789,8 @@ class GhostBrowserSession(AbstractAsyncContextManager):
             url, wait_until="domcontentloaded", timeout=self._config.timeout_ms
         )
         await self._settle_page(page)
-        self._revisions[tab_id] += 1
+        if not self._bump_revision(tab_id):
+            raise TabGoneError(tab_id)
         return await self.tab(tab_id)
 
     async def content(self, tab_id: str) -> str:
@@ -887,7 +897,8 @@ class GhostBrowserSession(AbstractAsyncContextManager):
                 )
                 if page.is_closed():
                     raise TabGoneError(tab_id) from error
-                self._revisions[tab_id] += 1
+                if not self._bump_revision(tab_id):
+                    raise TabGoneError(tab_id)
                 await self._settle_page(page)
         raise TabGoneError(tab_id)
 
@@ -908,8 +919,7 @@ class GhostBrowserSession(AbstractAsyncContextManager):
         except BrowserDriverError as error:
             logger.debug("No ad skip on {}: {}", tab_id, type(error).__name__)
             return False
-        self._revisions[tab_id] += 1
-        return True
+        return self._bump_revision(tab_id)
 
     async def _capture_snapshot(self, tab_id: str, page: Any) -> BrowserSnapshot:
         locator = page.locator("button, a, input, select, textarea, [role]")
@@ -918,7 +928,9 @@ class GhostBrowserSession(AbstractAsyncContextManager):
         # Batched handles are only trusted when the DOM did not change between calls.
         if len(batch) != len(entries):
             batch = None
-        revision = self._revisions[tab_id]
+        revision = self._revisions.get(tab_id)
+        if revision is None:
+            raise TabGoneError(tab_id)
         snapshot_id = f"snapshot-{uuid4().hex}"
         refs = []
         handles: dict[str, Any] = {}
@@ -1201,6 +1213,17 @@ class GhostBrowserSession(AbstractAsyncContextManager):
             return BrowserActionResult(success=False, outcome=str(error)[:1000])
         if action.kind != "wait":
             await self._settle_page(page)
+        if (
+            snapshot.tab_id not in self._owned_pages
+            or snapshot.tab_id not in self._revisions
+        ):
+            return BrowserActionResult(
+                success=False,
+                outcome="tab closed",
+                error_code=BrowseErrorCode.TAB_GONE,
+                before_url=before_url,
+                after_url=page.url,
+            )
         self._last_action_at = time.monotonic()
         opened_tab_id: str | None = None
         opened_url: str | None = None
@@ -1249,7 +1272,14 @@ class GhostBrowserSession(AbstractAsyncContextManager):
                 opened_tab_id = popup_tab_id
                 opened_url = popup_url
                 reused_existing_tab = False
-        self._revisions[snapshot.tab_id] += 1
+        if not self._bump_revision(snapshot.tab_id):
+            return BrowserActionResult(
+                success=False,
+                outcome="tab closed",
+                error_code=BrowseErrorCode.TAB_GONE,
+                before_url=before_url,
+                after_url=page.url,
+            )
         return BrowserActionResult(
             success=True,
             outcome="action executed (reused existing tab)"
@@ -1303,6 +1333,7 @@ class GhostBrowserSession(AbstractAsyncContextManager):
                 await locator.scroll_into_view_if_needed()
                 await locator.click(timeout=5_000, force=True)
                 await self._settle_page(page)
-                self._revisions[tab_id] += 1
+                if not self._bump_revision(tab_id):
+                    raise TabGoneError(tab_id)
                 return True
         return False

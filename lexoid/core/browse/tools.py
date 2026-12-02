@@ -48,6 +48,8 @@ _ACCESS_DENIAL_PATTERN = re.compile(
     r"|request (?:was )?blocked|are you a robot|verify (?:that )?you are (?:a )?human",
     re.IGNORECASE,
 )
+# Actions that re-contact the current page's source unless a click leaves it.
+_SOURCE_RETRY_KINDS = frozenset({"click", "type", "select", "keypress", "refresh"})
 # Passive checks may clear on their own; give them one short chance first.
 _VERIFICATION_SETTLE_S = 3.0
 _VERIFICATION_POLL_S = 0.5
@@ -553,6 +555,29 @@ class BrowserToolset:
             )
         return await self._run(BrowserAction(kind="open_tab", url=url))
 
+    async def _revisit_refusal(self, action: BrowserAction) -> str | None:
+        """Refuse actions that would contact a blocked or capped source again."""
+        if action.kind not in _SOURCE_RETRY_KINDS:
+            return None
+        assert self._snapshot is not None
+        element = next(
+            (item for item in self._snapshot.elements if item.ref == action.ref), None
+        )
+        href = element.href if action.kind == "click" and element else None
+        if href and href.startswith(("http://", "https://")):
+            # A link to another source leaves the blocked page and stays allowed.
+            destination = href
+        else:
+            try:
+                destination = await self._get_tab_url(self._tab_id)
+            except TabGoneError:
+                return None
+        if self.is_blocked_url(destination):
+            return self._blocked_source_json(destination)
+        if self.is_capped_url(destination):
+            return self._capped_source_json(destination)
+        return None
+
     def _blocked_source_json(self, url: str) -> str:
         domain = self.source_domain(url)
         return json.dumps(
@@ -778,6 +803,9 @@ class BrowserToolset:
         if self._snapshot is None:
             await self.observe()
         assert self._snapshot is not None
+        refusal = await self._revisit_refusal(action)
+        if refusal is not None:
+            return refusal
         action.snapshot_id = self._snapshot.snapshot_id
         call_desc = _format_action_call(safe_action, self._snapshot)
         logger.info(
