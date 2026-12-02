@@ -12,12 +12,12 @@ output_dir = "tests/outputs"
 os.makedirs(output_dir, exist_ok=True)
 models = [
     # Google models
-    # "gemini-4-argon",
+    "gemini-4-carbon",
     # "gemini-3.8-flash",
-    "gemini-3.5-flash-lite",
+    # "gemini-3.5-flash-lite",
     # OpenAI models
     # "gpt-6-astra",
-    "gpt-6.1-sol",
+    "gpt-6.2-sol",
     # "gpt-6-luna",
     # Anthropic models
     # "claude-opus-5-5",
@@ -198,13 +198,9 @@ async def test_parsing_txt_type():
 )
 async def test_parsing_url_txt_type(sample_url):
     parser_type = "AUTO"
-    results_1 = parse(
-        sample_url, parser_type, page_nums=1, pages_per_split=1, as_pdf=False
-    )["raw"]
+    results_1 = parse(sample_url, parser_type, page_nums=1, pages_per_split=1, as_pdf=False)["raw"]
 
-    results_2 = parse(
-        sample_url, parser_type, page_nums=1, pages_per_split=1, as_pdf=True
-    )["raw"]
+    results_2 = parse(sample_url, parser_type, page_nums=1, pages_per_split=1, as_pdf=True)["raw"]
     assert len([results_1]) == 1
     assert len([results_2]) == 1
 

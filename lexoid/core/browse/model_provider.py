@@ -21,26 +21,59 @@ try:
 except ImportError:  # pragma: no cover - exercised by a clean core install
     OpenAIChatClient = None  # type: ignore[misc,assignment]
 
+try:
+    from agent_framework.anthropic import AnthropicClient
+except ImportError:  # pragma: no cover - exercised by a clean core install
+    AnthropicClient = None  # type: ignore[misc,assignment]
+
+try:
+    from agent_framework.gemini import GeminiChatClient
+except ImportError:  # pragma: no cover - exercised by a clean core install
+    GeminiChatClient = None  # type: ignore[misc,assignment]
+
 from lexoid.core.browse.schemas import BrowseUsage
 from lexoid.core.parse_type.llm_parser import create_response
 from lexoid.core.utils import get_api_provider_for_model
 
 ChatClient = BaseChatClient
 
+# Agent Framework's Anthropic default (1,024) truncates assessor and synthesizer JSON.
+_ANTHROPIC_DEFAULT_MAX_TOKENS = 8_192
+
 
 def create_chat_client(model: str) -> ChatClient:
-    """Create the native OpenAI client or the Lexoid provider fallback."""
+    """Create a native Agent Framework client, or the provider fallback.
+
+    OpenAI, Anthropic, and Gemini models use native clients that support
+    navigator tool calls. Other providers use ``LexoidChatClient``.
+    """
     try:
         provider = get_api_provider_for_model(model)
     except ValueError as error:
         raise ValueError(f"model_unsupported: {model}") from error
-    if provider == "openai":
-        if OpenAIChatClient is None:
-            raise ImportError(
-                "Browse OpenAI support requires: pip install 'lexoid[browse]'"
-            )
-        return OpenAIChatClient(model=model)
-    return LexoidChatClient(model)
+    native_clients = {
+        "openai": OpenAIChatClient,
+        "anthropic": AnthropicClient,
+        "gemini": GeminiChatClient,
+    }
+    if provider not in native_clients:
+        return LexoidChatClient(model)
+    client_class = native_clients[provider]
+    if client_class is None:
+        raise ImportError(f"Browse {provider} support requires: pip install 'lexoid[browse]'")
+    return client_class(model=model)
+
+
+def default_agent_options(client: Any, role_options: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Return provider-appropriate agent options, with role options taking precedence."""
+    options: dict[str, Any] = {}
+    if OpenAIChatClient is not None and isinstance(client, OpenAIChatClient):
+        options["store"] = False
+    elif AnthropicClient is not None and isinstance(client, AnthropicClient):
+        options["max_tokens"] = _ANTHROPIC_DEFAULT_MAX_TOKENS
+    if role_options:
+        options.update(role_options)
+    return options
 
 
 def browse_usage_from_response(response: Any) -> BrowseUsage:
@@ -66,9 +99,7 @@ class LexoidChatClient(BaseChatClient):
 
     def __init__(self, model: str) -> None:
         if BaseChatClient is object:
-            raise ImportError(
-                "Browse requires optional dependencies. Install with: pip install 'lexoid[browse]'"
-            )
+            raise ImportError("Browse requires optional dependencies. Install with: pip install 'lexoid[browse]'")
         super().__init__()
         self.model = model
         try:
@@ -110,9 +141,7 @@ class LexoidChatClient(BaseChatClient):
             raw_representation=response,
         )
 
-    async def complete_json(
-        self, system_prompt: str, user_prompt: str
-    ) -> tuple[str, BrowseUsage]:
+    async def complete_json(self, system_prompt: str, user_prompt: str) -> tuple[str, BrowseUsage]:
         """Request constrained JSON and normalize provider usage."""
         response = await self.get_response(
             messages=[

@@ -305,12 +305,16 @@
 - Set default LLM to `gemini-3.5-flash`
 - Updated benchmark with the latest Gemini, GPT, and Claude models, and AUTO mode results
 
-## [0.1.26-dev-Unreleased]
+## [0.1.26]
 
 ### Added
 
 - `BrowseLimits.max_duration_s` and `lexoid browse --max-duration-s`: a wall-clock budget for the whole browse job (default: 600 seconds, including planning)
+- Native Claude and Gemini support for every `browse()` role, including navigator tool calls, through Microsoft Agent Framework's Anthropic and Gemini clients. Both connectors are installed by `lexoid[browse]` and are currently beta upstream.
 
 ### Changed
 
 - Browse runs that reach their duration budget now stop collecting and return an answer from captured evidence with `coverage.stop_reason == "budget_exhausted"`. Callers that relied on unbounded runs should raise `max_duration_s`.
+- Dependency ranges: `anthropic>=1.11,<3`, `google-genai>=2.25,<4`, and `agent-framework-core>=1.24,<2`.
+- `default` model options in `BrowseModelConfig` no longer apply to roles that use a different provider.
+- `browse()` closes the model clients it creates when the task finishes.

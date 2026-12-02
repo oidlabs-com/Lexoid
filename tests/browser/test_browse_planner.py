@@ -27,9 +27,7 @@ def validate_planned_task(query, payload, limits):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("invented_filter", [False, True])
-async def test_planner_receives_current_date_and_preserves_search_assumptions(
-    monkeypatch, invented_filter
-):
+async def test_planner_receives_current_date_and_preserves_search_assumptions(monkeypatch, invented_filter):
     class FrozenDatetime(datetime):
         @classmethod
         def now(cls, tz=None):
@@ -47,19 +45,13 @@ async def test_planner_receives_current_date_and_preserves_search_assumptions(
             'limits: {"max_duration_s": 600.0, "max_steps": 50, "max_pages": 10}'
             f"\n\n{query}"
         )
-        return json.dumps(
-            {
-                "seed_urls": ["https://www.google.com/travel/flights"],
-                "subject": query,
-                "source_scope": {"mode": "unrestricted", "evidence": None},
-                "strategy": {"assumptions": assumptions},
-                "constraints": {
-                    "filters": [{"field": "departure date", "value": "2030-06-01"}]
-                    if invented_filter
-                    else []
-                },
-            }
-        ), agents.BrowseUsage()
+        return json.dumps({
+            "seed_urls": ["https://www.google.com/travel/flights"],
+            "subject": query,
+            "source_scope": {"mode": "unrestricted", "evidence": None},
+            "strategy": {"assumptions": assumptions},
+            "constraints": {"filters": [{"field": "departure date", "value": "2030-06-01"}] if invented_filter else []},
+        }), agents.BrowseUsage()
 
     monkeypatch.setattr(agents, "datetime", FrozenDatetime)
     monkeypatch.setattr(agents, "_run_json_agent", fake_agent)
@@ -95,9 +87,7 @@ def test_planner_accepts_user_supplied_url_and_host():
         ("https://search.brave.com/", "search.brave.com"),
     ],
 )
-def test_planner_defaults_open_ended_query_to_configured_search_provider(
-    default_search_url, expected_domain
-):
+def test_planner_defaults_open_ended_query_to_configured_search_provider(default_search_url, expected_domain):
     task = _validate_planned_task(
         "Lisbon in March for two, foodies, no layovers",
         {
@@ -112,9 +102,7 @@ def test_planner_defaults_open_ended_query_to_configured_search_provider(
 
     assert task.seed_urls == [default_search_url]
     assert task.allowed_domains == [expected_domain]
-    assert any(
-        "configured default provider" in item for item in task.strategy.assumptions
-    )
+    assert any("configured default provider" in item for item in task.strategy.assumptions)
     assert any("No starting source was provided" in item for item in task.warnings)
 
 
@@ -193,9 +181,7 @@ def test_planner_rejects_unsupported_default_search_provider():
         ),
     ],
 )
-def test_planner_validates_and_preserves_restricted_source_scope(
-    query, seed, scope, evidence
-):
+def test_planner_validates_and_preserves_restricted_source_scope(query, seed, scope, evidence):
     domain = seed.split("//", 1)[1].split("/", 1)[0].removeprefix("www.")
     task = validate_planned_task(
         query,
@@ -432,10 +418,7 @@ def test_planner_rejects_invented_url_and_domain():
 
 
 def test_planner_preserves_user_filters():
-    filter_query = (
-        "Go to https://tmsearch.uspto.gov/ and retrieve all cases related to "
-        "Arash Samadani as attorney"
-    )
+    filter_query = "Go to https://tmsearch.uspto.gov/ and retrieve all cases related to Arash Samadani as attorney"
     task = validate_planned_task(
         filter_query,
         {
@@ -479,9 +462,7 @@ def test_planner_separates_evaluation_criteria_from_hard_filters():
                         "value": "5,000 SF",
                     }
                 ],
-                "evaluation_criteria": [
-                    "likely suited for opening a Korean BBQ restaurant"
-                ],
+                "evaluation_criteria": ["likely suited for opening a Korean BBQ restaurant"],
             },
         },
         BrowseLimits(),
@@ -489,9 +470,7 @@ def test_planner_separates_evaluation_criteria_from_hard_filters():
 
     assert len(task.constraints.filters) == 1
     assert task.constraints.filters[0].value == "5,000 SF"
-    assert task.constraints.evaluation_criteria == [
-        "likely suited for opening a Korean BBQ restaurant"
-    ]
+    assert task.constraints.evaluation_criteria == ["likely suited for opening a Korean BBQ restaurant"]
 
 
 def test_planner_drops_invented_evaluation_criteria_with_warning():
@@ -512,10 +491,7 @@ def test_planner_drops_invented_evaluation_criteria_with_warning():
 
 
 def test_planner_rejects_invented_filter_value():
-    filter_query = (
-        "Go to https://tmsearch.uspto.gov/ and retrieve all cases related to "
-        "Arash Samadani as attorney"
-    )
+    filter_query = "Go to https://tmsearch.uspto.gov/ and retrieve all cases related to Arash Samadani as attorney"
     payload = {
         "seed_urls": ["https://tmsearch.uspto.gov/"],
         "subject": "Arash Samadani",
@@ -543,30 +519,88 @@ async def test_lexoid_client_uses_agent_framework_response_path(monkeypatch):
         },
     )
 
-    response, usage = await LexoidChatClient("test-model").complete_json(
-        "Return JSON.", "Complete."
-    )
+    response, usage = await LexoidChatClient("test-model").complete_json("Return JSON.", "Complete.")
 
     assert response == '{"kind":"done"}'
     assert usage.total == 5
 
 
-def test_openai_models_use_native_agent_framework_client(monkeypatch):
+@pytest.mark.parametrize(
+    ("provider", "client_attr"),
+    [
+        ("openai", "OpenAIChatClient"),
+        ("anthropic", "AnthropicClient"),
+        ("gemini", "GeminiChatClient"),
+    ],
+)
+def test_native_providers_use_agent_framework_clients(monkeypatch, provider, client_attr):
     from lexoid.core.browse import model_provider
 
-    class NativeOpenAIClient:
+    class NativeClient:
         def __init__(self, *, model):
             self.model = model
 
-    monkeypatch.setattr(model_provider, "OpenAIChatClient", NativeOpenAIClient)
-    monkeypatch.setattr(
-        model_provider, "get_api_provider_for_model", lambda _: "openai"
-    )
+    monkeypatch.setattr(model_provider, client_attr, NativeClient)
+    monkeypatch.setattr(model_provider, "get_api_provider_for_model", lambda _: provider)
 
-    client = create_chat_client("gpt-5.6-sol")
+    client = create_chat_client("native-model")
 
-    assert isinstance(client, NativeOpenAIClient)
-    assert client.model == "gpt-5.6-sol"
+    assert isinstance(client, NativeClient)
+    assert client.model == "native-model"
+
+
+def test_native_provider_without_connector_requests_browse_extra(monkeypatch):
+    from lexoid.core.browse import model_provider
+
+    monkeypatch.setattr(model_provider, "AnthropicClient", None)
+    monkeypatch.setattr(model_provider, "get_api_provider_for_model", lambda _: "anthropic")
+
+    with pytest.raises(ImportError, match=r"lexoid\[browse\]"):
+        create_chat_client("claude-sonnet-5-5")
+
+
+def test_other_providers_use_lexoid_client(monkeypatch):
+    from lexoid.core.browse import model_provider
+
+    monkeypatch.setattr(model_provider, "get_api_provider_for_model", lambda _: "mistral")
+
+    assert isinstance(create_chat_client("mistral-ocr"), LexoidChatClient)
+
+
+@pytest.mark.parametrize(
+    ("client_attr", "expected"),
+    [
+        ("OpenAIChatClient", {"store": False, "reasoning": {"effort": "low"}}),
+        ("AnthropicClient", {"max_tokens": 8_192, "reasoning": {"effort": "low"}}),
+        ("GeminiChatClient", {"reasoning": {"effort": "low"}}),
+    ],
+)
+def test_default_agent_options_are_provider_specific(monkeypatch, client_attr, expected):
+    from lexoid.core.browse import model_provider
+
+    class NativeClient:
+        pass
+
+    for attr in ("OpenAIChatClient", "AnthropicClient", "GeminiChatClient"):
+        monkeypatch.setattr(model_provider, attr, type(attr, (), {}))
+    monkeypatch.setattr(model_provider, client_attr, NativeClient)
+
+    options = model_provider.default_agent_options(NativeClient(), {"reasoning": {"effort": "low"}})
+
+    assert options == expected
+
+
+def test_role_options_override_provider_defaults(monkeypatch):
+    from lexoid.core.browse import model_provider
+
+    class NativeAnthropicClient:
+        pass
+
+    monkeypatch.setattr(model_provider, "AnthropicClient", NativeAnthropicClient)
+
+    options = model_provider.default_agent_options(NativeAnthropicClient(), {"max_tokens": 2_048})
+
+    assert options == {"max_tokens": 2_048}
 
 
 @pytest.mark.asyncio
@@ -630,9 +664,7 @@ def test_planner_strategy_validation_and_rendering():
                 "Prefer attorney-specific field if available",
                 "Do not confuse owner with attorney",
             ],
-            "assumptions": [
-                "Targeting attorney-of-record rather than examining attorney"
-            ],
+            "assumptions": ["Targeting attorney-of-record rather than examining attorney"],
         },
     }
     task = validate_planned_task(
@@ -724,8 +756,7 @@ def test_extract_query_sources_literal_domains():
     from lexoid.core.browse.policy import extract_query_sources
 
     query = (
-        "Check weather.gov and forecast.weather.gov for alerts. "
-        "Do not email support@example.com, e.g. for questions."
+        "Check weather.gov and forecast.weather.gov for alerts. Do not email support@example.com, e.g. for questions."
     )
     sources = extract_query_sources(query)
     assert "https://weather.gov/" in sources
@@ -802,9 +833,7 @@ def test_planner_with_inferred_seeds():
 
 
 def test_planner_rejects_inferred_seed_not_in_query():
-    weather_query = (
-        "First, on Google (https://www.google.com/), search for Baltimore weather."
-    )
+    weather_query = "First, on Google (https://www.google.com/), search for Baltimore weather."
     payload = {
         "seed_urls": ["https://www.google.com/"],
         "inferred_seeds": [

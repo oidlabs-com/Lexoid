@@ -65,6 +65,8 @@ pip install "lexoid[browse]"
 patchright install --with-deps chromium
 ```
 
+`browse()` supports OpenAI (`gpt-*`), Claude (`claude-*`), and Gemini (`gemini-*`) models for every role, using the API keys listed above. Other providers can run the planner, extractor, assessor, and synthesizer roles, but not the tool-calling navigator.
+
 ## Building `.whl` from source
 
 > [!NOTE] Installing the package from within the virtual environment could cause unexpected behavior, as Lexoid creates and activates its own environment in order to build the wheel.

@@ -137,12 +137,8 @@ class CandidateAssessment(BaseModel):
 
     label: str = Field(min_length=1, max_length=500)
     source_url: str = Field(min_length=1, max_length=8_192)
-    hard_constraints: list[CandidateConstraintEvidence] = Field(
-        default_factory=list, max_length=20
-    )
-    criteria_support: list[CandidateCriterionEvidence] = Field(
-        default_factory=list, max_length=20
-    )
+    hard_constraints: list[CandidateConstraintEvidence] = Field(default_factory=list, max_length=20)
+    criteria_support: list[CandidateCriterionEvidence] = Field(default_factory=list, max_length=20)
     missing_facts: list[str] = Field(default_factory=list, max_length=20)
 
 
@@ -172,9 +168,7 @@ class SynthesisAssessment(BaseModel):
     based_on_claim_ids: list[str] = Field(default_factory=list, max_length=100)
 
 
-VerificationProvider = Literal[
-    "hcaptcha", "recaptcha", "perimeterx", "turnstile", "datadome"
-]
+VerificationProvider = Literal["hcaptcha", "recaptcha", "perimeterx", "turnstile", "datadome"]
 
 
 class BlockedSource(BaseModel):
@@ -207,9 +201,7 @@ class CoverageReport(BaseModel):
     gaps: list[str] = Field(default_factory=list, max_length=20)
     artifacts_truncated: bool = False
     validated_claims: int = Field(default=0, ge=0)
-    constraint_checks: list[ConstraintCheck] = Field(
-        default_factory=list, max_length=20
-    )
+    constraint_checks: list[ConstraintCheck] = Field(default_factory=list, max_length=20)
     blocked_sources: list[BlockedSource] = Field(default_factory=list, max_length=20)
 
 
@@ -217,6 +209,16 @@ def is_reasoning_model(model: str) -> bool:
     """Return whether a model identifier represents an OpenAI reasoning model."""
     name = model.split("/")[-1].lower()
     return name.startswith(("gpt-5", "gpt-6"))
+
+
+def _same_provider(left: str, right: str) -> bool:
+    # Deferred: the provider resolver lives in a heavy module.
+    from lexoid.core.utils import get_api_provider_for_model
+
+    try:
+        return get_api_provider_for_model(left) == get_api_provider_for_model(right)
+    except ValueError:
+        return left == right
 
 
 class RoleModelConfig(BaseModel):
@@ -282,9 +284,11 @@ class BrowseModelConfig(BaseModel):
         if not model:
             return {}
         is_reasoning = is_reasoning_model(model)
+        default = self.default
+        # Default options are provider-specific; a role on another provider ignores them.
         default_opts = (
-            self.default.resolved_options(is_reasoning)
-            if isinstance(self.default, RoleModelConfig)
+            default.resolved_options(is_reasoning)
+            if isinstance(default, RoleModelConfig) and _same_provider(default.model, model)
             else ({"reasoning": {"effort": "medium"}} if is_reasoning else {})
         )
         role_val = getattr(self, role)
@@ -310,9 +314,7 @@ class BrowseModelConfig(BaseModel):
         return None
 
     @classmethod
-    def from_value(
-        cls, value: str | BrowseModelConfig | dict[str, Any] | None
-    ) -> BrowseModelConfig:
+    def from_value(cls, value: str | BrowseModelConfig | dict[str, Any] | None) -> BrowseModelConfig:
         """Coerce a string, dict, or existing config into a BrowseModelConfig."""
         if value is None:
             return cls()
@@ -322,9 +324,7 @@ class BrowseModelConfig(BaseModel):
             return cls(default=value)
         if isinstance(value, dict):
             return cls.model_validate(value)
-        raise TypeError(
-            f"model_config must be str, dict, or BrowseModelConfig, got {type(value).__name__}"
-        )
+        raise TypeError(f"model_config must be str, dict, or BrowseModelConfig, got {type(value).__name__}")
 
 
 class BrowseLimits(BaseModel):
@@ -536,9 +536,7 @@ class BrowserActionTrace(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    event: Literal[
-        "plan", "observation", "action", "decision", "artifact", "warning", "terminal"
-    ]
+    event: Literal["plan", "observation", "action", "decision", "artifact", "warning", "terminal"]
     task_id: str = Field(min_length=1, max_length=128)
     timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     tab_id: str | None = None
@@ -563,9 +561,7 @@ class SourceScope(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    mode: Literal["unrestricted", "search_provider_only", "domain_only"] = (
-        "unrestricted"
-    )
+    mode: Literal["unrestricted", "search_provider_only", "domain_only"] = "unrestricted"
     evidence: str | None = Field(default=None, max_length=500)
 
     @property
@@ -607,9 +603,7 @@ class BrowseTask(BaseModel):
     @model_validator(mode="after")
     def _validate_has_seeds(self) -> Self:
         if not self.seed_urls and not self.inferred_seeds:
-            raise ValueError(
-                "browse task requires at least one explicit or inferred seed URL"
-            )
+            raise ValueError("browse task requires at least one explicit or inferred seed URL")
         return self
 
 
