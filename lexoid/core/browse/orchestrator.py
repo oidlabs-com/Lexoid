@@ -5,17 +5,20 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import os
+import time
 from collections.abc import Callable
 from typing import Any
 from urllib.parse import urlparse
 
 from lexoid.core.browse.agents import (
+    AssessorPriorContext,
     assess_page,
     extract_claims,
     navigate_with_tools,
+    next_claim_number,
     synthesize_answer,
 )
-from lexoid.core.browse.collector import capture_page
+from lexoid.core.browse.collector import CaptureUnstableError, capture_page
 from lexoid.core.browse.events import (
     BrowseEventListener,
     BrowseEventPublisher,
@@ -23,9 +26,14 @@ from lexoid.core.browse.events import (
 )
 from lexoid.core.browse.evidence import validated_claims, verify_constraints
 from lexoid.core.browse.model_provider import ChatClient
-from lexoid.core.browse.policy import is_allowed_url
+from lexoid.core.browse.policy import (
+    SEARCH_PROVIDER_HOSTS,
+    is_allowed_url,
+    normalize_domain,
+)
 from lexoid.core.browse.profiles import find_profile
 from lexoid.core.browse.schemas import (
+    BlockedSource,
     BrowserActionTrace,
     BrowseResult,
     BrowseTask,
@@ -52,6 +60,12 @@ from lexoid.core.ghost import GhostConfig, ghost_get_html
 from loguru import logger
 
 HtmlFetcher = Callable[[str, GhostConfig], tuple[str | None, dict[str, int]]]
+_MAX_CONSECUTIVE_BLOCKED_INVESTIGATIONS = 2
+# Follow-ups one site may take before a multi-site task must move on.
+_MAX_FOLLOWUPS_PER_SOURCE = 4
+_DURATION_BUDGET_WARNING = (
+    "Browse duration budget reached; stopped collecting to leave time for the answer."
+)
 
 
 def _add_usage(left: BrowseUsage, right: BrowseUsage) -> BrowseUsage:
@@ -61,6 +75,175 @@ def _add_usage(left: BrowseUsage, right: BrowseUsage) -> BrowseUsage:
         output=left.output + right.output,
         total=left.total + right.total,
     )
+
+
+async def _attribute_block(
+    session: GhostBrowserSession,
+    toolset: BrowserToolset,
+    outcome: NavigationOutcome,
+    *,
+    blocked_before: set[str],
+) -> None:
+    """Record the active tab's source when a blocked run named no source."""
+    if set(toolset.blocked_sources) - blocked_before:
+        return
+    try:
+        tab = await session.tab(toolset.tab_id)
+    except (TabGoneError, *BrowserDriverError):
+        return
+    # A navigator's report alone is not proof that the site denied access.
+    if not await toolset.shows_access_denial(toolset.tab_id):
+        return
+    toolset.record_blocked(tab.url, outcome.value)
+
+
+def _assessor_context(
+    artifacts: list[PageArtifact],
+    attempted_objectives: list[str],
+    toolset: BrowserToolset,
+    task: BrowseTask,
+    remaining_duration_s: float,
+) -> AssessorPriorContext:
+    return {
+        "captured_urls": [item.url for item in artifacts],
+        "attempted_objectives": list(attempted_objectives),
+        "navigator_report": toolset.outcome_evidence,
+        "blocked_sources": list(toolset.blocked_sources),
+        "capped_sources": sorted(toolset.capped_sources),
+        "remaining_duration_s": round(remaining_duration_s),
+        "total_duration_s": task.limits.max_duration_s,
+        "remaining_steps": toolset.remaining_task_actions,
+        "total_steps": task.limits.max_steps,
+        "remaining_pages": max(0, task.limits.max_pages - len(artifacts)),
+    }
+
+
+def _artifact_permitted(artifact: PageArtifact, task: BrowseTask) -> bool:
+    """Return whether a captured page's own URL is still on the task allowlist."""
+    if is_allowed_url(artifact.url, task.allowed_domains):
+        return True
+    logger.debug(
+        "Browse task {} discarded capture of tab {}: URL {} is not permitted",
+        task.task_id,
+        artifact.tab_id,
+        artifact.url,
+    )
+    return False
+
+
+async def _assess_artifact(
+    client: ChatClient,
+    role_options: dict[str, Any] | None,
+    task: BrowseTask,
+    artifact: PageArtifact,
+    artifacts: list[PageArtifact],
+    claims: list[EvidenceClaim],
+    gaps: list[str],
+    prior_context: AssessorPriorContext,
+    publisher: BrowseEventPublisher,
+    *,
+    decision_only: bool = False,
+) -> tuple[EvidenceAssessment, list[EvidenceClaim], list[str], BrowseUsage]:
+    """Assess one captured page and return the validated cumulative state."""
+    assessment, new_claims, usage = await assess_page(
+        client,
+        task,
+        artifact,
+        claims,
+        gaps,
+        prior_context=prior_context,
+        role_options=role_options,
+    )
+    if decision_only:
+        new_claims = []
+    validated_new_claims = validated_claims(new_claims, artifacts)
+    claims = validated_claims(claims + new_claims, artifacts)
+    assessment, assessment_warnings = _validate_assessment(
+        assessment,
+        task,
+        claims,
+        len(new_claims) - len(validated_new_claims),
+    )
+    await publisher.emit(
+        BrowserActionTrace(
+            event="decision",
+            task_id=task.task_id,
+            tab_id=artifact.tab_id,
+            metadata={
+                "role": "assessor",
+                "question": "Is the evidence sufficient, what facts remain missing, and which candidate evidence supports each criterion?",
+                "state_ref": {
+                    "artifact_id": artifact.artifact_id,
+                    "source_url": artifact.url,
+                },
+                "options": {
+                    "answerability": ["sufficient", "partial", "insufficient"],
+                    "next_action": ["paginate", "investigate", "stop"],
+                },
+                "selected": assessment.model_dump(mode="json"),
+                "usage": usage.model_dump(mode="json"),
+            },
+        )
+    )
+    logger.debug(
+        "Browse task {} assessment after page {}: {}",
+        task.task_id,
+        len(artifacts),
+        assessment.model_dump(mode="json"),
+    )
+    return assessment, claims, assessment_warnings, usage
+
+
+async def _extract_round_claims(
+    client: ChatClient,
+    role_options: dict[str, Any] | None,
+    task: BrowseTask,
+    round_artifacts: list[PageArtifact],
+    artifacts: list[PageArtifact],
+    claims: list[EvidenceClaim],
+    gaps: list[str],
+    publisher: BrowseEventPublisher,
+) -> tuple[list[EvidenceClaim], BrowseUsage]:
+    """Extract claims from several new pages concurrently and add them to ``claims``."""
+    results = await asyncio.gather(
+        *(
+            extract_claims(
+                client,
+                [artifact],
+                task,
+                prior_gaps=gaps,
+                role_options=role_options,
+            )
+            for artifact in round_artifacts
+        )
+    )
+    usage = BrowseUsage()
+    claim_number = next_claim_number(claims)
+    new_claims: list[EvidenceClaim] = []
+    for page_claims, page_usage in results:
+        usage = _add_usage(usage, page_usage)
+        for claim in page_claims:
+            # Each extraction numbers from claim-1; IDs must stay unique per task.
+            new_claims.append(
+                claim.model_copy(update={"claim_id": f"claim-{claim_number}"})
+            )
+            claim_number += 1
+    claims = validated_claims(claims + new_claims, artifacts)
+    await publisher.emit(
+        BrowserActionTrace(
+            event="decision",
+            task_id=task.task_id,
+            metadata={
+                "role": "extractor",
+                "state_ref": {
+                    "artifact_ids": [item.artifact_id for item in round_artifacts]
+                },
+                "selected": {"claims_proposed": len(new_claims)},
+                "usage": usage.model_dump(mode="json"),
+            },
+        )
+    )
+    return claims, usage
 
 
 def _validate_assessment(
@@ -291,6 +474,7 @@ async def run_task(
     extractor_options: dict[str, Any] | None = None,
     synthesizer_client: ChatClient | None = None,
     synthesizer_options: dict[str, Any] | None = None,
+    started_monotonic: float | None = None,
 ) -> BrowseResult:
     """Capture one allowlisted page and return a typed, grounded task result.
 
@@ -302,8 +486,22 @@ async def run_task(
 
     ``on_verification_required`` is awaited when a hCaptcha or reCAPTCHA challenge
     blocks a visible browser; without it, or when headless, the task is blocked.
+
+    ``started_monotonic`` lets callers count work done before this call, such as
+    planning, against ``limits.max_duration_s``.
     """
     task = task.model_copy(deep=True)
+    deadline_monotonic = (
+        started_monotonic if started_monotonic is not None else time.monotonic()
+    ) + task.limits.max_duration_s
+    synthesis_reserve_s = min(180.0, task.limits.max_duration_s * 0.20)
+
+    def remaining_duration_s() -> float:
+        return max(0.0, deadline_monotonic - time.monotonic())
+
+    def in_synthesis_reserve() -> bool:
+        return remaining_duration_s() <= synthesis_reserve_s
+
     publisher = BrowseEventPublisher(event_listener)
     await publisher.emit(
         BrowserActionTrace(
@@ -347,6 +545,7 @@ async def run_task(
     retained_tabs: list[OpenTab] = []
     assessment: EvidenceAssessment | None = None
     verification_provider: str | None = None
+    blocked_sources: list[BlockedSource] = []
     url = task.seed_urls[0] if task.seed_urls else task.inferred_seeds[0].url
     if not task.seed_urls and task.inferred_seeds:
         warnings.append(
@@ -461,7 +660,7 @@ async def run_task(
                             "Navigator did not report a verified outcome; collected "
                             "page state may not reflect the requested search."
                         )
-                if toolset.is_quarantined:
+                if toolset.is_quarantined or not await toolset.ensure_live_tab():
                     navigation_outcome = NavigationOutcome.BLOCKED
                     current_tab = None
                 else:
@@ -473,6 +672,7 @@ async def run_task(
                     toolset.step_limit_reached and not toolset.is_quarantined
                 )
                 artifacts: list[PageArtifact] = []
+                seen_hashes: set[str] = set()
                 if toolset.is_quarantined:
                     stop_reason = "blocked"
                     warnings.append(
@@ -501,19 +701,45 @@ async def run_task(
                         # Navigation self-reported blocked/timeout, but the page was
                         # reached; capture the reached page as evidence rather than
                         # discarding it based solely on model self-report.
-                        max_iterations = 1
+                        await _attribute_block(
+                            session, toolset, navigation_outcome, blocked_before=set()
+                        )
                         stop_reason = "blocked"
                         warnings.append(
                             f"Navigation reported {navigation_outcome.value}, but reached "
                             "page was captured for evidence assessment."
                         )
+                        if toolset.has_unblocked_source():
+                            max_iterations = task.limits.max_pages
+                            warnings.append(
+                                "Continuing with permitted sources that did not block "
+                                "access."
+                            )
+                        else:
+                            max_iterations = 1
                     else:
                         max_iterations = task.limits.max_pages
                         stop_reason = "budget_exhausted"
 
                     capture_outcome = navigation_outcome
-                    seen_hashes: set[str] = set()
+                    consecutive_blocked = 0
+                    blocked_objectives: set[str] = set()
+                    attempted_objective_keys: set[str] = set()
+                    followups_by_source: dict[str, int] = {}
+                    seed_sources = {
+                        toolset.source_domain(seed)
+                        for seed in task.seed_urls
+                        + [item.url for item in task.inferred_seeds]
+                        if normalize_domain(seed) not in SEARCH_PROVIDER_HOSTS
+                    }
+                    multi_site = len(seed_sources) > 1
+                    captured_tab_urls: dict[str, str] = {}
+                    replan_pending = False
                     for index in range(max_iterations):
+                        if not await toolset.ensure_live_tab():
+                            stop_reason = "blocked"
+                            warnings.append("No open browser tab remained to capture.")
+                            break
                         current_tab = await session.tab(toolset.tab_id)
                         if not is_allowed_url(current_tab.url, task.allowed_domains):
                             logger.debug(
@@ -529,98 +755,173 @@ async def run_task(
                                 "Page capture skipped: current tab URL is outside the HTTPS task allowlist."
                             )
                             break
-                        artifact = await capture_page(
-                            session,
-                            toolset.tab_id,
-                            len(artifacts) + 1,
-                            task.limits.max_artifact_chars,
+                        # Pages the navigator left in other tabs are evidence too.
+                        capture_targets = [current_tab]
+                        if hasattr(session, "list_tabs"):
+                            capture_targets += [
+                                tab
+                                for tab in await session.list_tabs()
+                                if tab.tab_id != current_tab.tab_id
+                                and captured_tab_urls.get(tab.tab_id) != tab.url
+                                and is_allowed_url(tab.url, task.allowed_domains)
+                                and not toolset.is_blocked_url(tab.url)
+                            ]
+                        new_pages = 0
+                        assessed_sufficient = False
+                        replanned_from_evidence = False
+                        round_artifacts: list[PageArtifact] = []
+                        decision_artifact: PageArtifact | None = None
+                        for target in capture_targets:
+                            if len(artifacts) >= task.limits.max_pages:
+                                break
+                            is_active = target.tab_id == current_tab.tab_id
+                            try:
+                                if not is_active:
+                                    await session.settle(target.tab_id)
+                                    settled_url = (await session.tab(target.tab_id)).url
+                                    if not is_allowed_url(
+                                        settled_url, task.allowed_domains
+                                    ):
+                                        logger.debug(
+                                            "Browse task {} skipped background tab {}: redirected to {}",
+                                            task.task_id,
+                                            target.tab_id,
+                                            settled_url,
+                                        )
+                                        continue
+                                artifact = await capture_page(
+                                    session,
+                                    target.tab_id,
+                                    len(artifacts) + 1,
+                                    task.limits.max_artifact_chars,
+                                )
+                            except CaptureUnstableError:
+                                continue
+                            except (TabGoneError, *BrowserDriverError):
+                                if is_active:
+                                    raise
+                                continue
+                            # Capture may still observe a redirect after the URL check.
+                            if not _artifact_permitted(artifact, task):
+                                continue
+                            captured_tab_urls[target.tab_id] = artifact.url
+                            # A repeated page means capture stopped progressing, not
+                            # that it finished.
+                            if artifact.content_hash in seen_hashes:
+                                continue
+                            seen_hashes.add(artifact.content_hash)
+                            artifacts.append(artifact)
+                            new_pages += 1
+                            round_artifacts.append(artifact)
+                            if is_active:
+                                decision_artifact = artifact
+                        # One full assessment per round; other new pages only add claims.
+                        # Pages captured too late to assess still stay evidence.
+                        replan_from_existing = (
+                            not round_artifacts and replan_pending and bool(artifacts)
                         )
-                        # A repeated page means capture stopped progressing, not
-                        # that it finished.
-                        if artifact.content_hash in seen_hashes:
-                            stop_reason = "no_progress"
-                            break
-                        seen_hashes.add(artifact.content_hash)
-                        artifacts.append(artifact)
-                        if effective_assessor_client is not None:
+                        if (
+                            (round_artifacts or replan_from_existing)
+                            and effective_assessor_client is not None
+                            and not in_synthesis_reserve()
+                        ):
+                            decision_artifact = decision_artifact or (
+                                round_artifacts[-1]
+                                if round_artifacts
+                                else artifacts[-1]
+                            )
+                            replan_pending = False
+                            replanned_from_evidence = replan_from_existing
+                            previous_assessment = assessment
+                            other_artifacts = [
+                                item
+                                for item in round_artifacts
+                                if item is not decision_artifact
+                            ]
+                            if other_artifacts:
+                                claims, extract_usage = await _extract_round_claims(
+                                    extractor_client or effective_assessor_client,
+                                    (
+                                        extractor_options
+                                        if extractor_client is not None
+                                        else effective_assessor_options
+                                    ),
+                                    task,
+                                    other_artifacts,
+                                    artifacts,
+                                    claims,
+                                    gaps,
+                                    publisher,
+                                )
+                                agent_usage = _add_usage(agent_usage, extract_usage)
                             (
                                 assessment,
-                                new_claims,
+                                claims,
+                                assessment_warnings,
                                 assess_usage,
-                            ) = await assess_page(
+                            ) = await _assess_artifact(
                                 effective_assessor_client,
+                                effective_assessor_options,
                                 task,
-                                artifact,
+                                decision_artifact,
+                                artifacts,
                                 claims,
                                 gaps,
-                                prior_context={
-                                    "captured_urls": [item.url for item in artifacts],
-                                    "attempted_objectives": list(attempted_objectives),
-                                    "navigator_report": toolset.outcome_evidence,
-                                },
-                                role_options=effective_assessor_options,
+                                _assessor_context(
+                                    artifacts,
+                                    attempted_objectives,
+                                    toolset,
+                                    task,
+                                    remaining_duration_s(),
+                                ),
+                                publisher,
+                                decision_only=replan_from_existing,
                             )
                             agent_usage = _add_usage(agent_usage, assess_usage)
-                            validated_new_claims = validated_claims(
-                                new_claims, artifacts
-                            )
-                            claims = validated_claims(claims + new_claims, artifacts)
-                            assessment, assessment_warnings = _validate_assessment(
-                                assessment,
-                                task,
-                                claims,
-                                len(new_claims) - len(validated_new_claims),
-                            )
                             warnings.extend(assessment_warnings)
+                            # A replan picks the next step; it cannot change what is proven.
+                            if replan_from_existing and previous_assessment is not None:
+                                replanned: EvidenceAssessment = assessment.model_copy(
+                                    update={
+                                        "answerability": previous_assessment.answerability,
+                                        "candidates": previous_assessment.candidates,
+                                        "gaps": list(
+                                            dict.fromkeys(
+                                                previous_assessment.gaps
+                                                + assessment.gaps
+                                            )
+                                        )[:20],
+                                    }
+                                )
+                                assessment = replanned
                             candidate_assessments = assessment.candidates
                             gaps = assessment.gaps
-                            await publisher.emit(
-                                BrowserActionTrace(
-                                    event="decision",
-                                    task_id=task.task_id,
-                                    tab_id=artifact.tab_id,
-                                    metadata={
-                                        "role": "assessor",
-                                        "question": "Is the evidence sufficient, what facts remain missing, and which candidate evidence supports each criterion?",
-                                        "state_ref": {
-                                            "artifact_id": artifact.artifact_id,
-                                            "source_url": artifact.url,
-                                        },
-                                        "options": {
-                                            "answerability": [
-                                                "sufficient",
-                                                "partial",
-                                                "insufficient",
-                                            ],
-                                            "next_action": [
-                                                "paginate",
-                                                "investigate",
-                                                "stop",
-                                            ],
-                                        },
-                                        "selected": assessment.model_dump(mode="json"),
-                                    },
-                                )
+                            assessed_sufficient = (
+                                assessment.answerability == "sufficient"
                             )
-                            logger.debug(
-                                "Browse task {} assessment after page {}: {}",
-                                task.task_id,
-                                len(artifacts),
-                                assessment.model_dump(mode="json"),
-                            )
-                            if assessment.answerability == "sufficient":
-                                stop_reason = "sufficient"
-                                break
-                            if assessment.next_action == "stop":
-                                stop_reason = "no_next_action"
-                                break
+                        if assessed_sufficient:
+                            stop_reason = "sufficient"
+                            break
+                        if in_synthesis_reserve():
+                            stop_reason = "budget_exhausted"
+                            warnings.append(_DURATION_BUDGET_WARNING)
+                            break
+                        if new_pages == 0 and not replanned_from_evidence:
+                            stop_reason = "no_progress"
+                            break
+                        if assessment is not None and assessment.next_action == "stop":
+                            stop_reason = "no_next_action"
+                            break
                         if (
                             assessment is None
                             and capture_outcome is NavigationOutcome.NO_RESULTS
                         ):
                             stop_reason = "no_next_action"
                             break
-                        if index == max_iterations - 1:
+                        if (
+                            index == max_iterations - 1
+                            or len(artifacts) >= task.limits.max_pages
+                        ):
                             if stop_reason != "blocked":
                                 stop_reason = "budget_exhausted"
                             break
@@ -645,6 +946,23 @@ async def run_task(
                                 )
                                 stop_reason = "no_next_action"
                                 break
+                            objective_key = " ".join(
+                                assessment.objective.lower().split()
+                            )
+                            if objective_key in attempted_objective_keys:
+                                warnings.append(
+                                    "Assessor repeated an investigation objective; "
+                                    "stopping further follow-up."
+                                )
+                                stop_reason = (
+                                    "blocked"
+                                    if objective_key in blocked_objectives
+                                    else "no_next_action"
+                                )
+                                break
+                            blocked_before = set(toolset.blocked_sources)
+                            if hasattr(session, "list_tabs"):
+                                await toolset.leave_blocked_tab()
                             fresh_observation = await toolset.observe()
                             (
                                 investigate_outcome,
@@ -663,6 +981,37 @@ async def run_task(
                             )
                             agent_usage = _add_usage(agent_usage, investigate_usage)
                             capture_outcome = investigate_outcome
+                            if multi_site:
+                                try:
+                                    landed = (await session.tab(toolset.tab_id)).url
+                                except (TabGoneError, *BrowserDriverError):
+                                    landed = ""
+                                source = toolset.source_domain(landed) if landed else ""
+                                if (
+                                    source
+                                    and normalize_domain(landed)
+                                    not in SEARCH_PROVIDER_HOSTS
+                                ):
+                                    followups_by_source[source] = (
+                                        followups_by_source.get(source, 0) + 1
+                                    )
+                                    if (
+                                        followups_by_source[source]
+                                        >= _MAX_FOLLOWUPS_PER_SOURCE
+                                        and source not in toolset.capped_sources
+                                    ):
+                                        toolset.capped_sources.add(source)
+                                        warnings.append(
+                                            f"Follow-up budget for {source} used; "
+                                            "moving on to other requested sites."
+                                        )
+                            # A run cut off by its action budget may resume the same objective.
+                            if not (
+                                toolset.step_limit_reached
+                                or investigate_outcome
+                                is NavigationOutcome.BUDGET_EXHAUSTED
+                            ):
+                                attempted_objective_keys.add(objective_key)
                             attempted_objectives.append(
                                 f"{assessment.objective} -> {investigate_outcome.value}"
                             )
@@ -681,11 +1030,34 @@ async def run_task(
                                 # Investigation failed, but evidence captured so
                                 # far remains valid and must not be discarded.
                                 stop_reason = "blocked"
+                                if not toolset.is_quarantined:
+                                    await _attribute_block(
+                                        session,
+                                        toolset,
+                                        investigate_outcome,
+                                        blocked_before=blocked_before,
+                                    )
+                                    blocked_objectives.add(objective_key)
+                                    consecutive_blocked += 1
+                                if (
+                                    toolset.is_quarantined
+                                    or consecutive_blocked
+                                    >= _MAX_CONSECUTIVE_BLOCKED_INVESTIGATIONS
+                                    or not toolset.has_unblocked_source()
+                                ):
+                                    warnings.append(
+                                        f"Investigation objective reported {investigate_outcome.value}; "
+                                        "continuing with evidence captured so far."
+                                    )
+                                    break
                                 warnings.append(
                                     f"Investigation objective reported {investigate_outcome.value}; "
-                                    "continuing with evidence captured so far."
+                                    "skipping that source and continuing with other "
+                                    "permitted sources."
                                 )
-                                break
+                                replan_pending = True
+                                continue
+                            consecutive_blocked = 0
                             if (
                                 investigate_outcome
                                 is NavigationOutcome.BUDGET_EXHAUSTED
@@ -706,11 +1078,125 @@ async def run_task(
                             else:
                                 await session.settle(toolset.tab_id)
                                 continue
-                        if not await session.advance_to_next_result_page(
-                            toolset.tab_id
+                        if (
+                            assessment is not None
+                            and assessment.next_action == "paginate"
+                            and assessment.paginate_url
                         ):
+                            listing_tab_id = next(
+                                (
+                                    tab_id
+                                    for tab_id, captured_url in captured_tab_urls.items()
+                                    if captured_url == assessment.paginate_url
+                                ),
+                                None,
+                            )
+                            if listing_tab_id is not None:
+                                await toolset.activate_tab(listing_tab_id)
+                        try:
+                            advanced = await session.advance_to_next_result_page(
+                                toolset.tab_id
+                            )
+                        except (TabGoneError, *BrowserDriverError) as error:
+                            logger.debug(
+                                "Browse task {} pagination failed on tab {}: {}",
+                                task.task_id,
+                                toolset.tab_id,
+                                type(error).__name__,
+                            )
+                            # The next round's ensure_live_tab moves to a live tab.
+                            warnings.append(
+                                "Could not open the next results page "
+                                f"({type(error).__name__}); continuing with "
+                                "other open tabs."
+                            )
+                            continue
+                        if not advanced:
                             stop_reason = "no_next_action"
                             break
+
+                # Retain evidence already opened in other allowlisted tabs. A
+                # blocked or exhausted active-tab loop must not discard those pages.
+                captured_tab_ids = {artifact.tab_id for artifact in artifacts}
+                tabs = (
+                    await session.list_tabs()
+                    if not toolset.is_quarantined
+                    and stop_reason != "sufficient"
+                    and hasattr(session, "list_tabs")
+                    else []
+                )
+                for tab in tabs:
+                    if len(artifacts) >= task.limits.max_pages:
+                        break
+                    if tab.tab_id in captured_tab_ids:
+                        continue
+                    if not is_allowed_url(
+                        tab.url, task.allowed_domains
+                    ) or toolset.is_blocked_url(tab.url):
+                        continue
+                    try:
+                        await session.settle(tab.tab_id)
+                        settled_url = (await session.tab(tab.tab_id)).url
+                        if not is_allowed_url(settled_url, task.allowed_domains):
+                            logger.debug(
+                                "Browse task {} skipped background tab {}: redirected to {}",
+                                task.task_id,
+                                tab.tab_id,
+                                settled_url,
+                            )
+                            continue
+                        artifact = await capture_page(
+                            session,
+                            tab.tab_id,
+                            len(artifacts) + 1,
+                            task.limits.max_artifact_chars,
+                        )
+                    except (CaptureUnstableError, TabGoneError, *BrowserDriverError):
+                        continue
+                    if not _artifact_permitted(artifact, task):
+                        continue
+                    if artifact.content_hash in seen_hashes:
+                        continue
+                    seen_hashes.add(artifact.content_hash)
+                    captured_tab_ids.add(tab.tab_id)
+                    artifacts.append(artifact)
+                    if (
+                        effective_assessor_client is not None
+                        and not in_synthesis_reserve()
+                    ):
+                        (
+                            assessment,
+                            claims,
+                            assessment_warnings,
+                            assess_usage,
+                        ) = await _assess_artifact(
+                            effective_assessor_client,
+                            effective_assessor_options,
+                            task,
+                            artifact,
+                            artifacts,
+                            claims,
+                            gaps,
+                            _assessor_context(
+                                artifacts,
+                                attempted_objectives,
+                                toolset,
+                                task,
+                                remaining_duration_s(),
+                            ),
+                            publisher,
+                        )
+                        agent_usage = _add_usage(agent_usage, assess_usage)
+                        warnings.extend(assessment_warnings)
+                        candidate_assessments = assessment.candidates
+                        gaps = assessment.gaps
+                        if assessment.answerability == "sufficient":
+                            stop_reason = "sufficient"
+                            break
+                        if assessment.next_action == "stop":
+                            stop_reason = "no_next_action"
+                            break
+
                 html = artifacts[0].text if artifacts else None
                 captured_urls = {
                     artifact.tab_id: artifact.url for artifact in artifacts
@@ -768,6 +1254,7 @@ async def run_task(
                 else:
                     retained_tabs = []
                 verification_provider = toolset.verification_required
+                blocked_sources = list(toolset.blocked_sources.values())[:20]
                 usage = {"input": 0, "output": 0, "total": 0}
     except asyncio.CancelledError:
         logger.debug("Browse task {} cancelled", task.task_id)
@@ -832,7 +1319,9 @@ async def run_task(
                     status=task.status,
                     navigation_outcome=navigation_outcome,
                     site_profile_id=profile.profile_id if profile else None,
-                    coverage=CoverageReport(stop_reason=early_stop),
+                    coverage=CoverageReport(
+                        stop_reason=early_stop, blocked_sources=blocked_sources
+                    ),
                     trace=publisher.events,
                     usage=blocked_usage,
                     plan_outcome=plan_outcome,
@@ -906,10 +1395,25 @@ async def run_task(
             "Browse task {} validated {} evidence claims", task.task_id, len(claims)
         )
     if verification_provider is not None:
-        stop_reason = "verification_required"
+        if stop_reason != "sufficient":
+            stop_reason = "verification_required"
         warnings.append(
             f"The site required {verification_provider} human verification that was "
             "not completed; the requested lookup was not verified."
+        )
+    for source in blocked_sources:
+        cause = (
+            f"{source.provider} human verification was not completed"
+            if source.provider
+            else f"navigation reported {source.reason}"
+        )
+        warnings.append(f"Source {source.domain} was not covered: {cause}.")
+    # A blocked source leaves the task incomplete unless the evidence suffices.
+    if blocked_sources and stop_reason != "sufficient":
+        stop_reason = (
+            "verification_required"
+            if any(source.provider for source in blocked_sources)
+            else "blocked"
         )
     # Completeness must follow the executor's stop reason, never model narration.
     capture_complete = stop_reason == "sufficient" and not any(
@@ -923,6 +1427,7 @@ async def run_task(
         artifacts_truncated=any(item.truncated for item in artifacts),
         validated_claims=len(claims),
         constraint_checks=verify_constraints(task.constraints.filters, claims),
+        blocked_sources=blocked_sources,
     )
     for check in coverage.constraint_checks:
         if not check.value_present:

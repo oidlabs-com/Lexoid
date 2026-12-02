@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import re
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -15,9 +16,11 @@ from lexoid.core.browse.policy import (
     authorize,
     fallback_search_domains,
     is_allowed_url,
+    normalize_domain,
     search_discovery_domain,
 )
 from lexoid.core.browse.schemas import (
+    BlockedSource,
     BrowseErrorCode,
     BrowserAction,
     BrowserActionResult,
@@ -27,14 +30,32 @@ from lexoid.core.browse.schemas import (
     NavigationOutcome,
     VerificationRequest,
 )
-from lexoid.core.browse.session import GhostBrowserSession, TabGoneError
+from lexoid.core.browse.session import (
+    BrowserDriverError,
+    GhostBrowserSession,
+    TabGoneError,
+)
 from loguru import logger
 
 TraceEmitter = Callable[[BrowserActionTrace], Awaitable[None]]
-_MAX_OPEN_TABS = 10
+# Bounds concurrent tabs to limit browser memory; captured pages are capped separately.
+_MAX_OPEN_TABS = 20
+# Denial pages state the denial near the top; scanning further invites false matches.
+_ACCESS_DENIAL_SCAN_CHARS = 2_000
+_ACCESS_DENIAL_PATTERN = re.compile(
+    r"access denied|access to this page has been denied|403 forbidden|error 403"
+    r"|error 429|too many requests|unusual traffic|you(?: have|'ve) been blocked"
+    r"|request (?:was )?blocked|are you a robot|verify (?:that )?you are (?:a )?human",
+    re.IGNORECASE,
+)
+# Actions that re-contact the current page's source unless a click leaves it.
+_SOURCE_RETRY_KINDS = frozenset({"click", "type", "select", "keypress", "refresh"})
 # Passive checks may clear on their own; give them one short chance first.
 _VERIFICATION_SETTLE_S = 3.0
 _VERIFICATION_POLL_S = 0.5
+# Challenges often reload the page after success; require a stable clear state.
+_VERIFICATION_CLEAR_STABLE_S = 2.0
+_VERIFICATION_CLEAR_MAX_S = 15.0
 
 
 def _contains_normalized(haystack: str, needle: str) -> bool:
@@ -148,6 +169,64 @@ class BrowserToolset:
         self.last_error_code: BrowseErrorCode | None = None
         # Provider of an uncompleted challenge; persists across navigator runs.
         self.verification_required: str | None = None
+        # Sources that stopped access, keyed by allowlist domain; never cleared by
+        # progress on another source.
+        self.blocked_sources: dict[str, BlockedSource] = {}
+        # Sources whose follow-up budget is spent in a multi-site task.
+        self.capped_sources: set[str] = set()
+
+    def source_domain(self, url: str) -> str:
+        """Return the allowlist domain covering a URL, else its bare host."""
+        matches = [
+            normalize_domain(domain)
+            for domain in self._task.allowed_domains
+            if is_allowed_url(url, [domain])
+        ]
+        if matches:
+            return max(matches, key=len)
+        return normalize_domain(url).removeprefix("www.")
+
+    def record_blocked(
+        self,
+        url: str,
+        reason: str,
+        *,
+        provider: str | None = None,
+        detail: str = "",
+    ) -> None:
+        """Remember that a source stopped access so it is not retried."""
+        domain = self.source_domain(url)
+        if not domain:
+            return
+        self.blocked_sources[domain] = BlockedSource.model_validate(
+            {
+                "domain": domain,
+                "url": url[:8_192],
+                "reason": reason,
+                "provider": provider,
+                "detail": detail[:500],
+            }
+        )
+
+    def is_blocked_url(self, url: str) -> bool:
+        """Return whether a URL belongs to a source that already blocked access."""
+        return bool(self.blocked_sources) and is_allowed_url(
+            url, list(self.blocked_sources)
+        )
+
+    def is_capped_url(self, url: str) -> bool:
+        """Return whether a URL belongs to a source whose follow-up budget is spent."""
+        return bool(self.capped_sources) and is_allowed_url(
+            url, list(self.capped_sources)
+        )
+
+    def has_unblocked_source(self) -> bool:
+        """Return whether any allowlisted source has not blocked access."""
+        return any(
+            not self.is_blocked_url(f"https://{normalize_domain(domain)}/")
+            for domain in self._task.allowed_domains
+            if normalize_domain(domain)
+        )
 
     @property
     def fallback_search_domains(self) -> list[str]:
@@ -192,6 +271,44 @@ class BrowserToolset:
         activate = getattr(self._session, "activate_tab", None)
         if activate is not None:
             await activate(tab_id)
+
+    async def activate_tab(self, tab_id: str) -> bool:
+        """Activate a live, permitted tab; return whether it is now active."""
+        if self._quarantined:
+            return False
+        if tab_id == self._tab_id:
+            return True
+        try:
+            url = await self._get_tab_url(tab_id)
+        except (TabGoneError, *BrowserDriverError):
+            return False
+        if (
+            not is_allowed_url(url, self._task.allowed_domains)
+            or self.is_blocked_url(url)
+            or self.is_capped_url(url)
+        ):
+            return False
+        previous_tab_id = self._tab_id
+        try:
+            await self._activate(tab_id)
+        except (TabGoneError, *BrowserDriverError):
+            self._tab_id = previous_tab_id
+            return False
+        self._snapshot = None
+        return True
+
+    async def shows_access_denial(self, tab_id: str) -> bool:
+        """Return whether a tab shows a site's access-denial page."""
+        text_content = getattr(self._session, "text_content", None)
+        if text_content is None:
+            return False
+        try:
+            text = await text_content(tab_id)
+        except (TabGoneError, *BrowserDriverError):
+            return False
+        return bool(
+            _ACCESS_DENIAL_PATTERN.search((text or "")[:_ACCESS_DENIAL_SCAN_CHARS])
+        )
 
     async def _get_tab_url(self, tab_id: str) -> str:
         if hasattr(self._session, "tab_url"):
@@ -411,10 +528,18 @@ class BrowserToolset:
 
     async def navigate(self, url: str) -> str:
         """Navigate to an allowlisted URL only."""
+        if self.is_blocked_url(url):
+            return self._blocked_source_json(url)
+        if self.is_capped_url(url):
+            return self._capped_source_json(url)
         return await self._run(BrowserAction(kind="navigate", url=url))
 
     async def open_tab(self, url: str) -> str:
         """Open an allowlisted HTTPS URL in a new tab and switch to it."""
+        if self.is_blocked_url(url):
+            return self._blocked_source_json(url)
+        if self.is_capped_url(url):
+            return self._capped_source_json(url)
         tabs = await self._session.list_tabs()
         existing = next(
             (t for t in tabs if t.url.split("#")[0] == url.split("#")[0]), None
@@ -429,6 +554,87 @@ class BrowserToolset:
                 }
             )
         return await self._run(BrowserAction(kind="open_tab", url=url))
+
+    async def _revisit_refusal(self, action: BrowserAction) -> str | None:
+        """Refuse actions that would contact a blocked or capped source again."""
+        if action.kind not in _SOURCE_RETRY_KINDS:
+            return None
+        assert self._snapshot is not None
+        element = next(
+            (item for item in self._snapshot.elements if item.ref == action.ref), None
+        )
+        href = element.href if action.kind == "click" and element else None
+        if href and href.startswith(("http://", "https://")):
+            # A link to another source leaves the blocked page and stays allowed.
+            destination = href
+        else:
+            try:
+                destination = await self._get_tab_url(self._tab_id)
+            except TabGoneError:
+                return None
+        if self.is_blocked_url(destination):
+            return self._blocked_source_json(destination)
+        if self.is_capped_url(destination):
+            return self._capped_source_json(destination)
+        return None
+
+    def _blocked_source_json(self, url: str) -> str:
+        domain = self.source_domain(url)
+        return json.dumps(
+            {
+                "success": False,
+                "error_code": BrowseErrorCode.SOURCE_BLOCKED.value,
+                "outcome": f"{domain} already blocked access in this task; do not "
+                "retry it. Continue with other permitted sources, or report the "
+                "block if none remain.",
+            }
+        )
+
+    def _capped_source_json(self, url: str) -> str:
+        domain = self.source_domain(url)
+        return json.dumps(
+            {
+                "success": False,
+                "error_code": BrowseErrorCode.SOURCE_BLOCKED.value,
+                "outcome": f"The follow-up budget for {domain} is used up; continue "
+                "with other requested sites that still lack evidence.",
+            }
+        )
+
+    async def ensure_live_tab(self) -> bool:
+        """Move off a closed or crashed active tab; return whether a live tab remains."""
+        if self._quarantined:
+            return False
+        try:
+            await self._get_tab_url(self._tab_id)
+            return True
+        except TabGoneError:
+            logger.warning("Active tab {} is gone; switching tabs", self._tab_id)
+            await self._handle_bad_tab(self._tab_id)
+            return not self._quarantined
+
+    async def leave_blocked_tab(self) -> None:
+        """Switch off a blocked or capped source's tab to another allowlisted tab."""
+        if self._quarantined:
+            return
+
+        def avoided(url: str) -> bool:
+            return self.is_blocked_url(url) or self.is_capped_url(url)
+
+        try:
+            if not avoided(await self._get_tab_url(self._tab_id)):
+                return
+        except TabGoneError:
+            logger.warning(
+                "Active tab {} is gone while trying to leave blocked tab", self._tab_id
+            )
+        for tab in await self._session.list_tabs():
+            if is_allowed_url(tab.url, self._task.allowed_domains) and not avoided(
+                tab.url
+            ):
+                await self._activate(tab.tab_id)
+                self._snapshot = None
+                return
 
     async def list_tabs(self) -> str:
         """List active tabs to inspect open pages."""
@@ -519,6 +725,16 @@ class BrowserToolset:
         if reported in {NavigationOutcome.RESULTS_READY, NavigationOutcome.NO_RESULTS}:
             # A verified outcome, e.g. via a fallback provider, supersedes the block.
             self.verification_required = None
+        elif reported in {NavigationOutcome.BLOCKED, NavigationOutcome.TIMEOUT}:
+            blocked_url = await self._get_tab_url(self._tab_id)
+            # Keep a more specific verification record for the same source, and
+            # block a whole source only when its page denies access.
+            if self.source_domain(
+                blocked_url
+            ) not in self.blocked_sources and await self.shows_access_denial(
+                self._tab_id
+            ):
+                self.record_blocked(blocked_url, reported.value, detail=evidence)
         self.outcome = reported
         self.outcome_evidence = evidence[:1000]
         await self._emit(
@@ -587,6 +803,9 @@ class BrowserToolset:
         if self._snapshot is None:
             await self.observe()
         assert self._snapshot is not None
+        refusal = await self._revisit_refusal(action)
+        if refusal is not None:
+            return refusal
         action.snapshot_id = self._snapshot.snapshot_id
         call_desc = _format_action_call(safe_action, self._snapshot)
         logger.info(
@@ -834,6 +1053,36 @@ class BrowserToolset:
             payload["observation"] = json.loads(await self.observe())
         return json.dumps(payload)
 
+    async def _challenge_cleared(
+        self, detect: Callable[[str], Awaitable[str | None]]
+    ) -> bool:
+        """Return whether the challenge stays gone after the page settles."""
+        deadline = time.monotonic() + _VERIFICATION_CLEAR_MAX_S
+        settle = getattr(self._session, "settle", None)
+        try:
+            if settle is not None:
+                await asyncio.wait_for(
+                    settle(self._tab_id), timeout=_VERIFICATION_CLEAR_MAX_S
+                )
+            clear_since: float | None = None
+            while True:
+                remaining = max(deadline - time.monotonic(), 0.1)
+                provider = await asyncio.wait_for(
+                    detect(self._tab_id), timeout=remaining
+                )
+                now = time.monotonic()
+                if provider is None:
+                    clear_since = now if clear_since is None else clear_since
+                    if now - clear_since >= _VERIFICATION_CLEAR_STABLE_S:
+                        return True
+                else:
+                    clear_since = None
+                if now >= deadline:
+                    return False
+                await asyncio.sleep(_VERIFICATION_POLL_S)
+        except TimeoutError:
+            return False
+
     async def _resolve_verification(self) -> dict[str, Any] | None:
         """Hand a blocking site challenge to a person, or block the task."""
         detect = getattr(self._session, "verification_challenge", None)
@@ -862,18 +1111,31 @@ class BrowserToolset:
                 metadata={"verification_required": request.model_dump()},
             )
         )
-        if self._verification_handler is not None:
+        timeout_ms = self._task.limits.verification_timeout_ms
+        verification_timed_out = False
+        # A person already had their chance on this source; don't prompt again.
+        already_blocked = self.is_blocked_url(url)
+        if self._verification_handler is not None and not already_blocked:
             await self._activate(self._tab_id)
             try:
-                completed = await self._verification_handler(request)
-                cleared = completed and await detect(self._tab_id) is None
+                completed = await asyncio.wait_for(
+                    self._verification_handler(request), timeout=timeout_ms / 1000
+                )
+                cleared = completed and await self._challenge_cleared(detect)
             except TabGoneError:
                 return None
+            except TimeoutError:
+                logger.warning(
+                    "Human verification handler timed out after {} ms", timeout_ms
+                )
+                verification_timed_out = True
+                cleared = False
             except Exception as error:
                 logger.warning("Verification handler failed: {}", error)
                 cleared = False
             if cleared:
                 self.verification_required = None
+                self.blocked_sources.pop(self.source_domain(url), None)
                 self._snapshot = None
                 await self._emit(
                     BrowserActionTrace(
@@ -891,14 +1153,28 @@ class BrowserToolset:
                     "repeating any submission",
                 }
         self.verification_required = provider
+        self.record_blocked(url, "verification_required", provider=provider)
         self.outcome = NavigationOutcome.BLOCKED
         self.last_error_code = BrowseErrorCode.VERIFICATION_REQUIRED
+        next_step = (
+            "Do not interact with the challenge or retry this site. If the task "
+            "needs other sites, continue with them; otherwise use a permitted "
+            "alternative only if source_scope allows it, else call "
+            "report_outcome('blocked', ...)"
+        )
+        if verification_timed_out:
+            outcome = (
+                f"the human verification handler timed out after {timeout_ms} ms; "
+                f"the challenge was not completed. {next_step}"
+            )
+        else:
+            outcome = (
+                "the site requires human verification that was not completed. "
+                f"{next_step}"
+            )
         return {
             "status": "required",
             "provider": provider,
             "error_code": BrowseErrorCode.VERIFICATION_REQUIRED.value,
-            "outcome": "the site requires human verification that was not "
-            "completed; do not interact with the challenge. Use a permitted "
-            "alternative only if source_scope allows it; otherwise call "
-            "report_outcome('blocked', ...)",
+            "outcome": outcome,
         }

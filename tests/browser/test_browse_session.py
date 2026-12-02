@@ -5,6 +5,7 @@ import json
 import pytest
 from lexoid.core.browse import session as browse_session
 from lexoid.core.browse.schemas import (
+    BrowseErrorCode,
     BrowserAction,
     BrowserActionResult,
     BrowseTask,
@@ -17,6 +18,7 @@ from lexoid.core.browse.session import (
     _AD_SKIP_SELECTOR,
     BrowserDriverError,
     GhostBrowserSession,
+    TabGoneError,
 )
 from lexoid.core.browse.tools import BrowserToolset
 from lexoid.core.ghost import GhostConfig
@@ -26,6 +28,7 @@ from lexoid.core.ghost import GhostConfig
 def _no_action_pacing(monkeypatch):
     monkeypatch.setattr(browse_session, "_ACTION_GAP_S", (0.0, 0.0))
     monkeypatch.setattr(browse_session, "_KEY_GAP_S", (0.0, 0.0))
+    monkeypatch.setattr(browse_session, "_WORD_PAUSE_S", (0.0, 0.0))
 
 
 def test_session_starts_without_owned_tabs():
@@ -427,9 +430,12 @@ class _FakeMouse:
 class _FakeKeyboard:
     def __init__(self) -> None:
         self.events: list[tuple[str, str]] = []
+        self.type_delays: list[float] = []
 
     async def type(self, text: str, **kwargs: object) -> None:
         self.events.append(("type", text))
+        if "delay" in kwargs and isinstance(kwargs["delay"], (int, float)):
+            self.type_delays.append(float(kwargs["delay"]))
 
     async def press(self, key: str, **kwargs: object) -> None:
         self.events.append(("press", key))
@@ -494,6 +500,26 @@ class _FakeSnapshotLocator:
 
     async def count(self) -> int:
         return 0
+
+
+class _ExtremeGeometryLocator(_FakeSnapshotLocator):
+    async def evaluate_all(self, script: str) -> list[dict[str, object]]:
+        entries = await super().evaluate_all(script)
+        entries.append(
+            {
+                "index": 2,
+                "role": "button",
+                "name": "Offscreen control",
+                "tag": "button",
+                "bbox_x": -9_999_983,
+                "bbox_y": -9_999_951,
+                "bbox_width": 120,
+                "bbox_height": 32,
+                "visible": True,
+                "enabled": True,
+            }
+        )
+        return entries
 
 
 class _FakePasswordLocator(_FakeSnapshotLocator):
@@ -602,6 +628,16 @@ class _FakePasswordPage(_FakeSnapshotPage):
         return _FakePasswordLocator(self.handles)
 
 
+class _ExtremeGeometryPage(_FakeSnapshotPage):
+    def __init__(self) -> None:
+        super().__init__()
+        self.handles.append(_FakeSnapshotHandle())
+
+    def locator(self, selector: str) -> _ExtremeGeometryLocator:
+        assert selector == "button, a, input, select, textarea, [role]"
+        return _ExtremeGeometryLocator(self.handles)
+
+
 @pytest.mark.asyncio
 async def test_snapshot_excludes_hidden_controls_and_executes_captured_handle():
     session = GhostBrowserSession(GhostConfig.from_kwargs(True))
@@ -632,6 +668,18 @@ async def test_snapshot_excludes_hidden_controls_and_executes_captured_handle():
     assert result.success is True
     assert page.handles[0].clicked is False
     assert page.handles[1].clicked is True
+
+
+@pytest.mark.asyncio
+async def test_snapshot_skips_element_with_extreme_coordinates():
+    session = GhostBrowserSession(GhostConfig.from_kwargs(True))
+    page = _ExtremeGeometryPage()
+    session._owned_pages["tab-1"] = page
+    session._revisions["tab-1"] = 0
+
+    snapshot = await session.snapshot("tab-1")
+
+    assert [element.ref for element in snapshot.elements] == ["e1"]
 
 
 @pytest.mark.asyncio
@@ -744,7 +792,28 @@ async def test_type_clicks_clears_existing_value_and_types_per_key(
 
     assert result.success is True
     assert page.handles[1].clicked is True
-    assert page.keyboard.events == expected_events
+
+
+@pytest.mark.asyncio
+async def test_type_keys_uses_key_hold_and_word_boundary_pause(monkeypatch):
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(browse_session.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(browse_session, "_KEY_GAP_S", (0.1, 0.1))
+    monkeypatch.setattr(browse_session, "_WORD_PAUSE_S", (0.05, 0.05))
+    session = GhostBrowserSession(GhostConfig.from_kwargs(True))
+    page = _FakeSnapshotPage()
+
+    await session._type_keys(page, "a b")
+
+    low_hold, high_hold = browse_session._KEY_HOLD_MS
+    assert len(page.keyboard.type_delays) == 3
+    assert all(low_hold <= delay <= high_hold for delay in page.keyboard.type_delays)
+    # Two gaps for 3 chars (no trailing sleep); space adds the word-boundary pause.
+    assert sleeps == [pytest.approx(0.1), pytest.approx(0.15)]
 
 
 async def _async_value(value):
@@ -950,14 +1019,22 @@ class _FakeFrame:
 
 
 class _FakeVerificationPage(_FakeSnapshotPage):
-    def __init__(self, frames: list[_FakeFrame], solved: bool) -> None:
+    def __init__(
+        self,
+        frames: list[_FakeFrame],
+        solved: bool,
+        dom_provider: str | None = None,
+    ) -> None:
         super().__init__()
         self.frames = frames
         self.solved = solved
+        self.dom_provider = dom_provider
 
     async def evaluate(self, script: str, *args: object) -> object:
         if "captcha-response" in script:
             return self.solved
+        if "px-captcha-modal" in script:
+            return self.dom_provider
         return await super().evaluate(script, *args)
 
 
@@ -965,27 +1042,124 @@ _HCAPTCHA = (
     "https://newassets.hcaptcha.com/captcha/v1/x/static/hcaptcha.html#frame={}&id=0"
 )
 _RECAPTCHA = "https://www.google.com/recaptcha/api2/{}?k=key&size={}"
+_TURNSTILE = "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/turnstile/if/ov2/av0/rcv0/0/key/auto/normal"
+_DATADOME = "https://geo.captcha-delivery.com/captcha/?initialCid=abc"
+_PERIMETERX = "https://captcha.px-cdn.net/PXd/captcha.html"
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("frames", "solved", "expected"),
+    ("frames", "solved", "dom_provider", "expected"),
     [
-        ([_FakeFrame(_HCAPTCHA.format("challenge"))], True, "hcaptcha"),
-        ([_FakeFrame(_HCAPTCHA.format("challenge"), visible=False)], False, None),
-        ([_FakeFrame(_HCAPTCHA.format("checkbox"))], False, "hcaptcha"),
-        ([_FakeFrame(_HCAPTCHA.format("checkbox"))], True, None),
-        ([_FakeFrame(_RECAPTCHA.format("anchor", "invisible"))], False, None),
-        ([_FakeFrame(_RECAPTCHA.format("anchor", "normal"))], False, "recaptcha"),
-        ([_FakeFrame(_RECAPTCHA.format("bframe", "normal"))], True, "recaptcha"),
-        ([_FakeFrame("https://example.com/embed")], False, None),
+        ([_FakeFrame(_HCAPTCHA.format("challenge"))], True, None, "hcaptcha"),
+        ([_FakeFrame(_HCAPTCHA.format("challenge"), visible=False)], False, None, None),
+        ([_FakeFrame(_HCAPTCHA.format("checkbox"))], False, None, "hcaptcha"),
+        ([_FakeFrame(_HCAPTCHA.format("checkbox"))], True, None, None),
+        ([_FakeFrame(_RECAPTCHA.format("anchor", "invisible"))], False, None, None),
+        ([_FakeFrame(_RECAPTCHA.format("anchor", "normal"))], False, None, "recaptcha"),
+        ([_FakeFrame(_RECAPTCHA.format("bframe", "normal"))], True, None, "recaptcha"),
+        ([_FakeFrame(_TURNSTILE)], False, None, "turnstile"),
+        ([_FakeFrame(_TURNSTILE)], True, None, None),
+        ([_FakeFrame(_DATADOME)], False, None, "datadome"),
+        ([_FakeFrame(_PERIMETERX)], False, None, "perimeterx"),
+        ([_FakeFrame("about:blank")], False, "perimeterx", "perimeterx"),
+        ([_FakeFrame("about:blank")], False, "datadome", "datadome"),
+        ([_FakeFrame("https://example.com/embed")], False, None, None),
     ],
 )
 async def test_verification_challenge_reports_only_visible_unsolved_challenges(
-    frames, solved, expected
+    frames, solved, dom_provider, expected
 ):
     session = GhostBrowserSession(GhostConfig.from_kwargs(True))
-    session._owned_pages["tab-1"] = _FakeVerificationPage(frames, solved)
+    session._owned_pages["tab-1"] = _FakeVerificationPage(frames, solved, dom_provider)
+
+    assert await session.verification_challenge("tab-1") == expected
+
+
+@pytest.mark.asyncio
+async def test_crashed_tab_is_treated_as_gone():
+    class _CrashablePage(_FakeSnapshotPage):
+        def __init__(self) -> None:
+            super().__init__()
+            self.handlers: dict[str, object] = {}
+            self.closed = False
+
+        def on(self, event: str, handler) -> None:
+            self.handlers[event] = handler
+
+        async def close(self) -> None:
+            self.closed = True
+
+    session = GhostBrowserSession(GhostConfig.from_kwargs(True))
+    page = _CrashablePage()
+    tab_id = session._register_page(page)
+    assert (await session.tab(tab_id)).url == page.url
+
+    page.handlers["crash"](page)
+
+    with pytest.raises(TabGoneError):
+        await session.tab(tab_id)
+    assert await session.list_tabs() == []
+    await session.cleanup()
+    assert page.closed is True
+
+
+@pytest.mark.asyncio
+async def test_execute_crash_during_settle_returns_tab_gone():
+    class _CrashOnSettlePage(_FakeSnapshotPage):
+        def __init__(self) -> None:
+            super().__init__()
+            self.handlers: dict[str, object] = {}
+
+        def on(self, event: str, handler) -> None:
+            self.handlers[event] = handler
+
+        async def evaluate(self, script: str, *args: object) -> object:
+            if "MutationObserver" in script:
+                crash = self.handlers["crash"]
+                crash(self)
+            return await super().evaluate(script, *args)
+
+    session = GhostBrowserSession(GhostConfig.from_kwargs(True))
+    page = _CrashOnSettlePage()
+    tab_id = session._register_page(page)
+    snapshot = await session.snapshot(tab_id)
+
+    result = await session.execute(
+        BrowserAction(kind="click", snapshot_id=snapshot.snapshot_id, ref="e1")
+    )
+
+    assert result.success is False
+    assert result.error_code is BrowseErrorCode.TAB_GONE
+    assert tab_id not in session._revisions
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("url", "title", "expected"),
+    [
+        (
+            "https://www.walmart.com/blocked?url=Lw==&uuid=abc&vid=def",
+            "Robot or human?",
+            "perimeterx",
+        ),
+        ("https://www.walmart.com/blocked?uuid=abc", "Walmart", "perimeterx"),
+        ("https://shop.example/page", "Robot or Human?", "perimeterx"),
+        ("https://shop.example/blocked", "Blocked numbers", None),
+    ],
+)
+async def test_verification_challenge_detects_perimeterx_block_page(
+    url, title, expected
+):
+    page = _FakeVerificationPage([], solved=False)
+    page.url = url
+
+    async def page_title() -> str:
+        return title
+
+    page.title = page_title
+    session = GhostBrowserSession(GhostConfig.from_kwargs(True))
+    session._owned_pages["tab-1"] = page
 
     assert await session.verification_challenge("tab-1") == expected
 

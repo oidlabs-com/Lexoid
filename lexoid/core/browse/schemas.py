@@ -31,6 +31,7 @@ class BrowseErrorCode(str, Enum):
     NAVIGATION_TIMEOUT = "navigation_timeout"
     MODEL_UNSUPPORTED = "model_unsupported"
     VERIFICATION_REQUIRED = "human_verification_required"
+    SOURCE_BLOCKED = "source_blocked"
 
 
 class NavigationOutcome(str, Enum):
@@ -157,6 +158,8 @@ class EvidenceAssessment(BaseModel):
     # Required when next_action is "investigate": what the navigator should do
     # next, e.g. "open the first record and confirm the attorney field".
     objective: str = Field(default="", max_length=2_000)
+    # Captured results-page URL to advance when next_action is "paginate".
+    paginate_url: str = Field(default="", max_length=8_192)
     candidates: list[CandidateAssessment] = Field(default_factory=list, max_length=100)
 
 
@@ -167,6 +170,23 @@ class SynthesisAssessment(BaseModel):
 
     statement: str = Field(min_length=1, max_length=2_000)
     based_on_claim_ids: list[str] = Field(default_factory=list, max_length=100)
+
+
+VerificationProvider = Literal[
+    "hcaptcha", "recaptcha", "perimeterx", "turnstile", "datadome"
+]
+
+
+class BlockedSource(BaseModel):
+    """A source domain that stopped access during this task."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    domain: str = Field(min_length=1, max_length=253)
+    url: str = Field(max_length=8_192)
+    reason: Literal["verification_required", "blocked", "timeout"]
+    provider: VerificationProvider | None = None
+    detail: str = Field(default="", max_length=500)
 
 
 class CoverageReport(BaseModel):
@@ -190,6 +210,7 @@ class CoverageReport(BaseModel):
     constraint_checks: list[ConstraintCheck] = Field(
         default_factory=list, max_length=20
     )
+    blocked_sources: list[BlockedSource] = Field(default_factory=list, max_length=20)
 
 
 def is_reasoning_model(model: str) -> bool:
@@ -313,10 +334,12 @@ class BrowseLimits(BaseModel):
 
     max_steps: int = Field(default=50, ge=1, le=150)
     max_steps_per_run: int = Field(default=20, ge=1, le=150)
-    max_pages: int = Field(default=5, ge=1, le=100)
+    max_pages: int = Field(default=10, ge=1, le=100)
     max_snapshot_chars: int = Field(default=20_000, ge=1_000, le=200_000)
     max_artifact_chars: int = Field(default=100_000, ge=1_000, le=2_000_000)
+    max_duration_s: float = Field(default=600.0, gt=0, le=7_200.0)
     timeout_ms: int = Field(default=60_000, ge=1_000, le=300_000)
+    verification_timeout_ms: int = Field(default=120_000, ge=1_000, le=300_000)
 
 
 # Page geometry (element boxes, scroll offsets) can far exceed the viewport on long pages.
@@ -505,7 +528,7 @@ class VerificationRequest(BaseModel):
     task_id: str = Field(min_length=1, max_length=128)
     tab_id: str = Field(min_length=1, max_length=128)
     url: str = Field(max_length=8_192)
-    provider: Literal["hcaptcha", "recaptcha"]
+    provider: VerificationProvider
 
 
 class BrowserActionTrace(BaseModel):

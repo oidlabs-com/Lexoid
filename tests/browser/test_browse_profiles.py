@@ -92,6 +92,14 @@ def test_browse_limits_default_to_task_and_run_budgets():
 
     assert limits.max_steps == 50
     assert limits.max_steps_per_run == 20
+    assert limits.max_duration_s == 600.0
+    assert limits.verification_timeout_ms == 120_000
+
+
+@pytest.mark.parametrize("timeout_ms", [999, 300_001])
+def test_browse_verification_timeout_is_bounded(timeout_ms):
+    with pytest.raises(ValueError):
+        BrowseLimits(verification_timeout_ms=timeout_ms)
 
 
 @pytest.mark.asyncio
@@ -116,6 +124,104 @@ async def test_reported_outcome_accepts_quoted_page_text():
 
     assert accepted["success"] is True
     assert toolset.outcome is NavigationOutcome.RESULTS_READY
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("page_text", "source_blocked"),
+    [
+        ("Access Denied. Reference #18.4f2", True),
+        ("Contact seller about this 2024 Volkswagen Tiguan", False),
+    ],
+)
+async def test_reported_block_records_source_only_on_denial_page(
+    page_text, source_blocked
+):
+    toolset = _toolset(page_text)
+
+    reported = json.loads(
+        await toolset.report_outcome("blocked", "Contact form button is unlabeled")
+    )
+
+    assert reported["success"] is True
+    assert toolset.outcome is NavigationOutcome.BLOCKED
+    assert ("example.test" in toolset.blocked_sources) is source_blocked
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kind", "tab_url", "href", "capped", "refused"),
+    [
+        ("refresh", "https://blocked.test/", None, False, True),
+        ("click", "https://blocked.test/", None, False, True),
+        ("click", "https://example.test/", "https://blocked.test/item", False, True),
+        ("click", "https://example.test/", "https://capped.test/item", True, True),
+        ("click", "https://blocked.test/", "https://example.test/next", False, False),
+        ("refresh", "https://example.test/", None, False, False),
+    ],
+)
+async def test_actions_do_not_revisit_blocked_or_capped_sources(
+    kind, tab_url, href, capped, refused
+):
+    executed: list[str] = []
+    snapshot = BrowserSnapshot(
+        snapshot_id="snapshot-1",
+        tab_id="tab-1",
+        page_revision=0,
+        url=tab_url,
+        viewport_width=1280,
+        viewport_height=720,
+        scroll_x=0,
+        scroll_y=0,
+        elements=[
+            ElementRef(
+                ref="e1",
+                snapshot_id="snapshot-1",
+                tab_id="tab-1",
+                frame_id="main",
+                node_id="0:1",
+                role="link",
+                name="Item",
+                href=href,
+            )
+        ],
+        content_hash="snapshot-hash",
+    )
+
+    class _Session(_OutcomeSession):
+        async def tab(self, tab_id: str) -> OpenTab:
+            return OpenTab(tab_id=tab_id, target_id="t1", url=tab_url)
+
+        async def execute(self, action: BrowserAction) -> BrowserActionResult:
+            executed.append(action.kind)
+            return BrowserActionResult(success=True, outcome="ok", after_url=tab_url)
+
+        async def snapshot(self, _tab_id: str) -> BrowserSnapshot:
+            return snapshot
+
+        async def verification_challenge(self, _tab_id: str) -> str | None:
+            return None
+
+    async def emit(_trace) -> None:
+        return None
+
+    task = BrowseTask(
+        seed_urls=["https://example.test/"],
+        subject="subject",
+        allowed_domains=["example.test", "blocked.test", "capped.test"],
+    )
+    toolset = BrowserToolset(cast(Any, _Session("page")), task, "tab-1", emit)
+    toolset._snapshot = snapshot
+    toolset.record_blocked("https://blocked.test/", "blocked")
+    if capped:
+        toolset.capped_sources.add("capped.test")
+
+    raw = await (toolset.refresh() if kind == "refresh" else toolset.click("e1"))
+
+    assert (executed == []) is refused
+    assert toolset.action_count == (0 if refused else 1)
+    if refused:
+        assert json.loads(raw)["error_code"] == BrowseErrorCode.SOURCE_BLOCKED.value
 
 
 @pytest.mark.asyncio
@@ -542,6 +648,99 @@ async def test_budget_exhaustion_still_paginates(monkeypatch, exhaustion_phase):
 
 
 @pytest.mark.asyncio
+async def test_tab_lost_while_paging_continues_on_another_tab(monkeypatch):
+    from lexoid.core.browse import orchestrator
+    from lexoid.core.browse.schemas import EvidenceAssessment, PageArtifact
+    from lexoid.core.browse.session import TabGoneError
+
+    closed: set[str] = set()
+    advance_calls = 0
+
+    class _Session(_FinalTabsMixin):
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+        async def open_page(self, url):
+            return await self.tab("tab-1")
+
+        async def tab(self, tab_id):
+            if tab_id in closed:
+                raise TabGoneError(tab_id)
+            return OpenTab(tab_id=tab_id, target_id=tab_id, url="https://example.test/")
+
+        async def list_tabs(self):
+            # The second tab only exists once the first has crashed.
+            return [await self.tab("tab-2")] if closed else [await self.tab("tab-1")]
+
+        async def close_tab(self, tab_id):
+            return None
+
+        async def settle(self, tab_id):
+            return None
+
+        async def advance_to_next_result_page(self, tab_id):
+            nonlocal advance_calls
+            advance_calls += 1
+            closed.add("tab-1")
+            raise TabGoneError(tab_id)
+
+    monkeypatch.setattr(orchestrator, "GhostBrowserSession", lambda cfg: _Session())
+
+    async def observe(self):
+        return "{}"
+
+    async def navigate(_client, toolset, *_args, **_kwargs):
+        return NavigationOutcome.RESULTS_READY, BrowseUsage()
+
+    async def capture(_session, tab_id, index, _max_chars):
+        return PageArtifact(
+            artifact_id=f"artifact-{index}",
+            url="https://example.test/",
+            tab_id=tab_id,
+            content_hash=f"hash-{index}",
+            text=f"Page {index}",
+        )
+
+    assessments = iter(
+        [
+            EvidenceAssessment(answerability="partial", next_action="paginate"),
+            EvidenceAssessment(answerability="sufficient", next_action="stop"),
+        ]
+    )
+
+    async def assess(*_args, **_kwargs):
+        return next(assessments), [], BrowseUsage()
+
+    monkeypatch.setattr(orchestrator.BrowserToolset, "observe", observe)
+    monkeypatch.setattr(orchestrator, "navigate_with_tools", navigate)
+    monkeypatch.setattr(orchestrator, "capture_page", capture)
+    monkeypatch.setattr(orchestrator, "assess_page", assess)
+
+    task = BrowseTask(
+        seed_urls=["https://example.test/"],
+        subject="subject",
+        allowed_domains=["example.test"],
+        retain_final_page=False,
+    )
+
+    result = await orchestrator.run_task(
+        task, navigator_client=object(), assessor_client=object()
+    )
+
+    task_result = result.task_results[0]
+    assert advance_calls == 1
+    assert [artifact.tab_id for artifact in task_result.artifacts] == [
+        "tab-1",
+        "tab-2",
+    ]
+    assert task_result.coverage.stop_reason == "sufficient"
+    assert any("next results page (TabGoneError)" in w for w in result.warnings)
+
+
+@pytest.mark.asyncio
 async def test_type_action_value_is_redacted_from_trace_and_tool_result():
     class _TypingSession(_OutcomeSession):
         def __init__(self) -> None:
@@ -752,7 +951,10 @@ async def test_action_is_denied_when_destination_cannot_be_verified():
         (None, ["hcaptcha"], "required"),
         (True, ["hcaptcha", None], "completed_by_user"),
         (True, ["hcaptcha"], "required"),
+        # The challenge disappears briefly, then returns after the page reloads.
+        (True, ["hcaptcha", None, "hcaptcha"], "required"),
         (False, ["hcaptcha", None], "required"),
+        ("timeout", ["hcaptcha"], "required"),
     ],
 )
 async def test_action_hands_blocking_verification_to_person_or_blocks(
@@ -762,6 +964,9 @@ async def test_action_hands_blocking_verification_to_person_or_blocks(
     from lexoid.core.browse.schemas import VerificationRequest
 
     monkeypatch.setattr(browse_tools, "_VERIFICATION_SETTLE_S", 0)
+    monkeypatch.setattr(browse_tools, "_VERIFICATION_POLL_S", 0)
+    monkeypatch.setattr(browse_tools, "_VERIFICATION_CLEAR_STABLE_S", 0.01)
+    monkeypatch.setattr(browse_tools, "_VERIFICATION_CLEAR_MAX_S", 0.2)
     snapshot = BrowserSnapshot(
         snapshot_id="snapshot-1",
         tab_id="tab-1",
@@ -807,6 +1012,10 @@ async def test_action_hands_blocking_verification_to_person_or_blocks(
 
     async def handler(request: VerificationRequest) -> bool:
         requests.append(request)
+        if handler_result == "timeout":
+            import asyncio
+
+            await asyncio.Event().wait()
         return bool(handler_result)
 
     async def emit(_trace) -> None:
@@ -816,6 +1025,11 @@ async def test_action_hands_blocking_verification_to_person_or_blocks(
         seed_urls=["https://example.test/"],
         subject="subject",
         allowed_domains=["example.test"],
+        limits=(
+            BrowseLimits(verification_timeout_ms=1_000)
+            if handler_result == "timeout"
+            else BrowseLimits()
+        ),
     )
     toolset = BrowserToolset(
         cast(Any, _VerificationSession()),
@@ -834,15 +1048,31 @@ async def test_action_hands_blocking_verification_to_person_or_blocks(
     if expected_status == "completed_by_user":
         assert "observation" in payload
         assert toolset.verification_required is None
+        assert toolset.blocked_sources == {}
         assert toolset.outcome is NavigationOutcome.UNKNOWN
     else:
         assert "observation" not in payload
         assert toolset.verification_required == "hcaptcha"
+        assert toolset.blocked_sources["example.test"].provider == "hcaptcha"
         assert toolset.outcome is NavigationOutcome.BLOCKED
         assert toolset.last_error_code is BrowseErrorCode.VERIFICATION_REQUIRED
+        if handler_result == "timeout":
+            assert "timed out after 1000 ms" in payload["verification"]["outcome"]
+        actions_before = toolset.action_count
+        retry = json.loads(await toolset.navigate("https://example.test/other"))
+        assert retry["error_code"] == BrowseErrorCode.SOURCE_BLOCKED.value
+        assert toolset.action_count == actions_before
+        assert toolset.has_unblocked_source() is False
         # A verified result reached another way, e.g. a fallback provider, clears it.
         await toolset.report_outcome("results_ready", "Case details")
         assert toolset.verification_required is None
+        # Progress elsewhere does not unblock the challenged source.
+        assert "example.test" in toolset.blocked_sources
+        prompts_before = len(requests)
+        if challenges[-1] is not None:
+            again = json.loads(await toolset.click("e1"))
+            assert again["error_code"] == BrowseErrorCode.SOURCE_BLOCKED.value
+            assert len(requests) == prompts_before
 
 
 @pytest.mark.asyncio
@@ -1722,6 +1952,9 @@ async def test_no_results_respects_assessment_and_actual_limits(
         async def settle(self, tab_id):
             return None
 
+        async def text_content(self, tab_id):
+            return "Access Denied" if scenario == "blocked" else "Transcript"
+
         async def advance_to_next_result_page(self, tab_id):
             if scenario == "no_next_page":
                 return False
@@ -1817,6 +2050,380 @@ async def test_no_results_respects_assessment_and_actual_limits(
         else BrowseTerminalState.LIMIT_REACHED
     )
     assert task_result.plan_outcome.stop_reason == expected_stop
+
+
+@pytest.mark.asyncio
+async def test_leave_blocked_tab_switches_to_unblocked_allowlisted_tab():
+    class _Session(_FinalTabsMixin):
+        async def list_tabs(self):
+            return [
+                OpenTab(tab_id="tab-1", target_id="t1", url="https://b.test/blocked"),
+                OpenTab(tab_id="tab-2", target_id="t2", url="https://outside.test/"),
+                OpenTab(tab_id="tab-3", target_id="t3", url="https://a.test/item"),
+            ]
+
+        async def tab(self, tab_id):
+            return next(t for t in await self.list_tabs() if t.tab_id == tab_id)
+
+    async def emit(_trace):
+        return None
+
+    task = BrowseTask(
+        seed_urls=["https://a.test/"],
+        subject="subject",
+        allowed_domains=["a.test", "b.test"],
+    )
+    toolset = BrowserToolset(cast(Any, _Session()), task, "tab-1", emit)
+    await toolset.leave_blocked_tab()
+    assert toolset.tab_id == "tab-1"
+
+    toolset.record_blocked("https://b.test/blocked", "blocked")
+    await toolset.leave_blocked_tab()
+    assert toolset.tab_id == "tab-3"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scenario,expected_objectives,expected_blocked,expected_stop,warning",
+    [
+        (
+            "continue",
+            [None, "Check B", "Check A detail"],
+            ["b.test"],
+            "blocked",
+            "skipping that source",
+        ),
+        (
+            "cap",
+            [None, "Check B", "Check C"],
+            ["b.test", "c.test"],
+            "blocked",
+            "continuing with evidence captured so far",
+        ),
+        (
+            "repeat",
+            [None, "Check B"],
+            ["b.test"],
+            "blocked",
+            "repeated an investigation objective",
+        ),
+        (
+            "repeat_success",
+            [None, "Check A detail"],
+            [],
+            "no_next_action",
+            "repeated an investigation objective",
+        ),
+        (
+            "unchanged",
+            [None, "Check B", "Check C detail"],
+            ["b.test"],
+            "blocked",
+            "skipping that source",
+        ),
+    ],
+)
+async def test_blocked_source_does_not_end_multi_site_task(
+    monkeypatch, scenario, expected_objectives, expected_blocked, expected_stop, warning
+):
+    from lexoid.core.browse import orchestrator
+    from lexoid.core.browse.schemas import (
+        EvidenceAssessment,
+        EvidenceClaim,
+        PageArtifact,
+    )
+
+    class _Session(_FinalTabsMixin):
+        current_url = "https://a.test/"
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+        async def open_page(self, url):
+            return await self.tab("tab-1")
+
+        async def tab(self, tab_id):
+            return OpenTab(tab_id=tab_id, target_id="t1", url=self.current_url)
+
+        async def text_content(self, tab_id):
+            return "Access Denied" if "/blocked" in self.current_url else "Details"
+
+        async def settle(self, tab_id):
+            return None
+
+    session = _Session()
+    monkeypatch.setattr(orchestrator, "GhostBrowserSession", lambda cfg: session)
+
+    async def observe(self):
+        return "{}"
+
+    monkeypatch.setattr(orchestrator.BrowserToolset, "observe", observe)
+    objectives: list[str | None] = []
+    destinations = {
+        "Check B": "https://b.test/blocked",
+        "Check C": "https://c.test/blocked",
+        "Check C detail": "https://c.test/detail",
+        "Check A detail": "https://a.test/detail",
+    }
+
+    async def navigate(_client, toolset, *_args, objective=None, **_kwargs):
+        objectives.append(objective)
+        toolset.begin_run()
+        toolset.action_count += 1
+        toolset.successful_action_count += 1
+        if objective is None:
+            return NavigationOutcome.RESULTS_READY, BrowseUsage()
+        session.current_url = destinations[objective]
+        if "/blocked" in session.current_url:
+            return NavigationOutcome.BLOCKED, BrowseUsage()
+        return NavigationOutcome.RESULTS_READY, BrowseUsage()
+
+    monkeypatch.setattr(orchestrator, "navigate_with_tools", navigate)
+
+    async def capture(_session, tab_id, index, _max_chars):
+        return PageArtifact(
+            artifact_id=f"artifact-{index}",
+            url=session.current_url,
+            tab_id=tab_id,
+            content_hash=("stable" if scenario == "unchanged" else f"hash-{index}"),
+            text=("Page" if scenario == "unchanged" else f"Page {index}"),
+        )
+
+    monkeypatch.setattr(orchestrator, "capture_page", capture)
+    next_objectives = {
+        "continue": ["Check B", "Check A detail", None],
+        "cap": ["Check B", "Check C", "Check A detail"],
+        "repeat": ["Check B", "Check B"],
+        "repeat_success": ["Check A detail", "Check A detail"],
+        "unchanged": ["Check B", "Check C detail"],
+    }[scenario]
+    seen_blocked: list[list[str]] = []
+    seen_attempted: list[list[str]] = []
+
+    async def assess(_client, _task, artifact, *_args, prior_context, **_kwargs):
+        seen_blocked.append(prior_context["blocked_sources"])
+        seen_attempted.append(prior_context["attempted_objectives"])
+        objective = next_objectives.pop(0)
+        is_replan = scenario == "unchanged" and len(seen_blocked) == 2
+        new_claims = (
+            [
+                EvidenceClaim(
+                    claim_id=f"claim-{len(seen_blocked)}",
+                    text="The page contains Page.",
+                    quote="Not on the page" if is_replan else "Page",
+                    artifact_id=artifact.artifact_id,
+                    source_url=artifact.url,
+                )
+            ]
+            if scenario == "unchanged"
+            else []
+        )
+        return (
+            EvidenceAssessment(
+                answerability="sufficient" if is_replan else "partial",
+                next_action="investigate" if objective else "stop",
+                objective=objective or "",
+            ),
+            new_claims,
+            BrowseUsage(),
+        )
+
+    monkeypatch.setattr(orchestrator, "assess_page", assess)
+    task = BrowseTask(
+        seed_urls=["https://a.test/"],
+        subject="Compare items across sites",
+        allowed_domains=["a.test", "b.test", "c.test"],
+        limits=BrowseLimits(max_steps=10, max_pages=5),
+        retain_final_page=False,
+    )
+
+    result = await orchestrator.run_task(
+        task, navigator_client=object(), assessor_client=object()
+    )
+
+    task_result = result.task_results[0]
+    assert objectives == expected_objectives
+    assert [
+        source.domain for source in task_result.coverage.blocked_sources
+    ] == expected_blocked
+    assert task_result.coverage.stop_reason == expected_stop
+    assert task_result.status is BrowseTerminalState.LIMIT_REACHED
+    assert seen_blocked[0] == []
+    assert seen_blocked[1] == (["b.test"] if expected_blocked else [])
+    if scenario == "unchanged":
+        assert len(seen_blocked) == 2
+        assert "Check B -> blocked" in seen_attempted[1]
+        assert task_result.coverage.pages_captured == 1
+        assert task_result.coverage.answerability == "partial"
+        assert len(task_result.claims) == 1
+    assert any(warning in w for w in result.warnings)
+    assert any("Source b.test was not covered" in w for w in result.warnings) is bool(
+        expected_blocked
+    )
+
+
+@pytest.mark.asyncio
+async def test_background_tab_redirected_during_settle_is_not_captured(monkeypatch):
+    from lexoid.core.browse import orchestrator
+    from lexoid.core.browse.schemas import EvidenceAssessment
+
+    class _Session(_FinalTabsMixin):
+        urls = {"tab-1": "https://a.test/", "tab-2": "https://a.test/item"}
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+        async def open_page(self, url):
+            return await self.tab("tab-1")
+
+        async def tab(self, tab_id):
+            return OpenTab(tab_id=tab_id, target_id=tab_id, url=self.urls[tab_id])
+
+        async def list_tabs(self):
+            return [await self.tab(tab_id) for tab_id in self.urls]
+
+        async def settle(self, tab_id):
+            if tab_id == "tab-2":
+                self.urls["tab-2"] = "https://evil.test/landing"
+
+        async def content(self, tab_id):
+            content_reads.append(self.urls[tab_id])
+            return f"<html><body>{self.urls[tab_id]}</body></html>"
+
+        async def media_state(self, tab_id):
+            return None
+
+    content_reads: list[str] = []
+    monkeypatch.setattr(orchestrator, "GhostBrowserSession", lambda cfg: _Session())
+
+    async def observe(self):
+        return "{}"
+
+    monkeypatch.setattr(orchestrator.BrowserToolset, "observe", observe)
+
+    async def navigate(_client, toolset, *_args, **_kwargs):
+        toolset.begin_run()
+        return NavigationOutcome.RESULTS_READY, BrowseUsage()
+
+    monkeypatch.setattr(orchestrator, "navigate_with_tools", navigate)
+    assessed: list[str] = []
+
+    async def assess(_client, _task, artifact, *_args, **_kwargs):
+        assessed.append(artifact.url)
+        return EvidenceAssessment(answerability="partial"), [], BrowseUsage()
+
+    monkeypatch.setattr(orchestrator, "assess_page", assess)
+    task = BrowseTask(
+        seed_urls=["https://a.test/"],
+        subject="Item details",
+        allowed_domains=["a.test"],
+        retain_final_page=False,
+    )
+
+    result = await orchestrator.run_task(
+        task, navigator_client=object(), assessor_client=object()
+    )
+
+    assert content_reads == ["https://a.test/"]
+    assert assessed == ["https://a.test/"]
+    assert [a.url for a in result.task_results[0].artifacts] == ["https://a.test/"]
+
+
+@pytest.mark.asyncio
+async def test_multi_site_follow_ups_are_capped_per_source(monkeypatch):
+    from lexoid.core.browse import orchestrator
+    from lexoid.core.browse.schemas import EvidenceAssessment, PageArtifact
+
+    class _Session(_FinalTabsMixin):
+        current_url = "https://a.test/"
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+        async def open_page(self, url):
+            return await self.tab("tab-1")
+
+        async def tab(self, tab_id):
+            return OpenTab(tab_id=tab_id, target_id="t1", url=self.current_url)
+
+        async def settle(self, tab_id):
+            return None
+
+    session = _Session()
+    monkeypatch.setattr(orchestrator, "GhostBrowserSession", lambda cfg: session)
+
+    async def observe(self):
+        return "{}"
+
+    monkeypatch.setattr(orchestrator.BrowserToolset, "observe", observe)
+    objectives: list[str | None] = []
+    toolsets = []
+
+    async def navigate(_client, toolset, *_args, objective=None, **_kwargs):
+        objectives.append(objective)
+        toolsets.append(toolset)
+        toolset.begin_run()
+        toolset.action_count += 1
+        toolset.successful_action_count += 1
+        if objective:
+            session.current_url = f"https://b.test/{objective}"
+        return NavigationOutcome.RESULTS_READY, BrowseUsage()
+
+    monkeypatch.setattr(orchestrator, "navigate_with_tools", navigate)
+
+    async def capture(_session, tab_id, index, _max_chars):
+        return PageArtifact(
+            artifact_id=f"artifact-{index}",
+            url=session.current_url,
+            tab_id=tab_id,
+            content_hash=f"hash-{index}",
+            text=f"Page {index}",
+        )
+
+    monkeypatch.setattr(orchestrator, "capture_page", capture)
+    seen_capped: list[list[str]] = []
+
+    async def assess(_client, _task, _artifact, *_args, prior_context, **_kwargs):
+        seen_capped.append(prior_context["capped_sources"])
+        round_number = len(seen_capped)
+        return (
+            EvidenceAssessment(
+                answerability="partial",
+                next_action="investigate" if round_number <= 4 else "stop",
+                objective=f"b{round_number}" if round_number <= 4 else "",
+            ),
+            [],
+            BrowseUsage(),
+        )
+
+    monkeypatch.setattr(orchestrator, "assess_page", assess)
+    task = BrowseTask(
+        seed_urls=["https://a.test/", "https://b.test/"],
+        subject="Compare items across sites",
+        allowed_domains=["a.test", "b.test"],
+        limits=BrowseLimits(max_steps=20, max_pages=10),
+        retain_final_page=False,
+    )
+
+    result = await orchestrator.run_task(
+        task, navigator_client=object(), assessor_client=object()
+    )
+
+    assert objectives == [None, "b1", "b2", "b3", "b4"]
+    assert seen_capped[:4] == [[], [], [], []]
+    assert seen_capped[4] == ["b.test"]
+    assert any("Follow-up budget for b.test" in w for w in result.warnings)
+    refused = json.loads(await toolsets[-1].navigate("https://b.test/other"))
+    assert refused["error_code"] == BrowseErrorCode.SOURCE_BLOCKED.value
 
 
 @pytest.mark.asyncio
@@ -1949,6 +2556,251 @@ async def test_investigate_objective_reruns_navigator_and_continues(monkeypatch)
 
 
 @pytest.mark.asyncio
+async def test_duration_budget_stops_collection_and_keeps_evidence(monkeypatch):
+    from lexoid.core.browse import orchestrator
+    from lexoid.core.browse.schemas import EvidenceAssessment, PageArtifact
+
+    clock = [0.0]
+    assessed_tab_ids: list[str] = []
+    extracted_tab_ids: list[str] = []
+    objectives: list[str] = []
+
+    class _Session(_FinalTabsMixin):
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+        async def open_page(self, url):
+            return await self.tab("tab-detail")
+
+        async def tab(self, tab_id):
+            return OpenTab(
+                tab_id=tab_id,
+                target_id=tab_id,
+                url=f"https://example.com/{tab_id.replace('tab-', '')}",
+            )
+
+        async def list_tabs(self):
+            return [await self.tab("tab-detail"), await self.tab("tab-listing")]
+
+        async def settle(self, tab_id):
+            return None
+
+    # Patch only the orchestrator's clock; asyncio keeps the real one.
+    monkeypatch.setattr(
+        orchestrator, "time", SimpleNamespace(monotonic=lambda: clock[0])
+    )
+    monkeypatch.setattr(orchestrator, "GhostBrowserSession", lambda cfg: _Session())
+    monkeypatch.setattr(
+        orchestrator.BrowserToolset, "observe", lambda self: _dummy_obs()
+    )
+
+    async def _dummy_obs():
+        return "{}"
+
+    async def navigate(client, toolset, task, obs, profile=None, **kwargs):
+        if kwargs.get("objective"):
+            objectives.append(kwargs["objective"])
+        toolset._tab_id = "tab-detail"
+        return NavigationOutcome.RESULTS_READY, BrowseUsage()
+
+    monkeypatch.setattr(orchestrator, "navigate_with_tools", navigate)
+
+    async def fake_capture(session, tab_id, index, max_chars):
+        return PageArtifact(
+            artifact_id=f"artifact-{index}",
+            url=f"https://example.com/{tab_id.replace('tab-', '')}",
+            tab_id=tab_id,
+            content_hash=f"hash-{index}-{tab_id}",
+            text=f"{tab_id} evidence",
+        )
+
+    monkeypatch.setattr(orchestrator, "capture_page", fake_capture)
+
+    async def fake_extract(client, artifacts, task, **kwargs):
+        extracted_tab_ids.extend(artifact.tab_id for artifact in artifacts)
+        return [], BrowseUsage()
+
+    monkeypatch.setattr(orchestrator, "extract_claims", fake_extract)
+
+    async def fake_assess(client, task, artifact, prior_claims, prior_gaps, **kwargs):
+        assessed_tab_ids.append(artifact.tab_id)
+        # A slow assessment pushes the run into the synthesis reserve.
+        clock[0] = 500.0
+        return (
+            EvidenceAssessment(
+                answerability="partial",
+                next_action="investigate",
+                objective="Open the next listing",
+            ),
+            [],
+            BrowseUsage(),
+        )
+
+    monkeypatch.setattr(orchestrator, "assess_page", fake_assess)
+
+    task = BrowseTask(
+        seed_urls=["https://example.com/detail"],
+        subject="Find matching listings",
+        allowed_domains=["example.com"],
+        limits=BrowseLimits(max_duration_s=600.0),
+    )
+
+    result = await orchestrator.run_task(
+        task,
+        navigator_client=object(),
+        extractor_client=object(),
+    )
+
+    task_result = result.task_results[0]
+    assert assessed_tab_ids == ["tab-detail"]
+    assert extracted_tab_ids == ["tab-listing"]
+    assert objectives == []
+    assert task_result.coverage.stop_reason == "budget_exhausted"
+    assert [artifact.tab_id for artifact in task_result.artifacts] == [
+        "tab-detail",
+        "tab-listing",
+    ]
+    assert orchestrator._DURATION_BUDGET_WARNING in result.warnings
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scenario", "expected_advanced"),
+    [
+        ("listing_open", ["tab-listing"]),
+        ("listing_closed", ["tab-detail"]),
+        ("listing_capped", ["tab-detail"]),
+    ],
+)
+async def test_round_is_assessed_once_and_paginates_named_results_tab(
+    monkeypatch, scenario, expected_advanced
+):
+    from lexoid.core.browse import orchestrator
+    from lexoid.core.browse.schemas import (
+        EvidenceAssessment,
+        EvidenceClaim,
+        PageArtifact,
+    )
+    from lexoid.core.browse.session import TabGoneError
+
+    advanced_tab_ids: list[str] = []
+    assessed: list[tuple[str, list[str]]] = []
+    closed: set[str] = set()
+    capped: set[str] = set()
+    active_tab = "tab-detail"
+    listing_url = "https://example.com/results"
+
+    class _Session(_FinalTabsMixin):
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+        async def open_page(self, url):
+            return await self.tab(active_tab)
+
+        async def tab(self, tab_id):
+            if tab_id in closed:
+                raise TabGoneError(tab_id)
+            url = (
+                listing_url if tab_id == "tab-listing" else "https://example.com/detail"
+            )
+            return OpenTab(tab_id=tab_id, target_id=tab_id, url=url)
+
+        async def list_tabs(self):
+            tab_ids = [active_tab] + [
+                tab_id
+                for tab_id in ("tab-detail", "tab-listing")
+                if tab_id != active_tab
+            ]
+            return [
+                await self.tab(tab_id) for tab_id in tab_ids if tab_id not in closed
+            ]
+
+        async def settle(self, tab_id):
+            return None
+
+        async def advance_to_next_result_page(self, tab_id):
+            advanced_tab_ids.append(tab_id)
+            return False
+
+    monkeypatch.setattr(orchestrator, "GhostBrowserSession", lambda cfg: _Session())
+    monkeypatch.setattr(
+        orchestrator.BrowserToolset, "observe", lambda self: _dummy_obs()
+    )
+    monkeypatch.setattr(
+        orchestrator.BrowserToolset, "is_capped_url", lambda self, url: url in capped
+    )
+
+    async def _dummy_obs():
+        return "{}"
+
+    async def navigate(client, toolset, task, obs, profile=None, **kwargs):
+        toolset._tab_id = active_tab
+        return NavigationOutcome.RESULTS_READY, BrowseUsage()
+
+    monkeypatch.setattr(orchestrator, "navigate_with_tools", navigate)
+
+    async def fake_capture(session, tab_id, index, max_chars):
+        return PageArtifact(
+            artifact_id=f"artifact-{index}",
+            url=(await session.tab(tab_id)).url,
+            tab_id=tab_id,
+            content_hash=f"hash-{index}-{tab_id}",
+            text="listing evidence" if tab_id == "tab-listing" else "detail evidence",
+        )
+
+    monkeypatch.setattr(orchestrator, "capture_page", fake_capture)
+
+    async def fake_extract(client, artifacts, task, **kwargs):
+        # Extractors number from claim-1; the orchestrator must renumber.
+        return [
+            EvidenceClaim(
+                claim_id="claim-1",
+                text="Listing shown",
+                quote="listing evidence",
+                artifact_id=artifacts[0].artifact_id,
+                source_url=artifacts[0].url,
+            )
+        ], BrowseUsage()
+
+    monkeypatch.setattr(orchestrator, "extract_claims", fake_extract)
+
+    async def fake_assess(client, task, artifact, prior_claims, prior_gaps, **kwargs):
+        assessed.append((artifact.tab_id, [c.claim_id for c in prior_claims]))
+        if scenario == "listing_closed":
+            closed.add("tab-listing")
+        elif scenario == "listing_capped":
+            capped.add(listing_url)
+        return (
+            EvidenceAssessment(next_action="paginate", paginate_url=listing_url),
+            [],
+            BrowseUsage(),
+        )
+
+    monkeypatch.setattr(orchestrator, "assess_page", fake_assess)
+
+    task = BrowseTask(
+        seed_urls=["https://example.com/results"],
+        subject="Find matching listings",
+        allowed_domains=["example.com"],
+    )
+
+    await orchestrator.run_task(
+        task,
+        navigator_client=object(),
+        extractor_client=object(),
+    )
+
+    assert assessed == [("tab-detail", ["claim-1"])]
+    assert advanced_tab_ids == expected_advanced
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "revisit_outcome",
     ["not_needed", "restored", "redirected", "playwright", "patchright"],
@@ -2071,6 +2923,11 @@ async def test_orchestrator_captures_and_paginates_on_switched_active_tab(
 
     monkeypatch.setattr(orchestrator, "capture_page", fake_capture)
 
+    async def fake_extract(client, artifacts, task, **kwargs):
+        return [], BrowseUsage()
+
+    monkeypatch.setattr(orchestrator, "extract_claims", fake_extract)
+
     async def fake_assess(client, task, artifact, prior_claims, prior_gaps, **kwargs):
         return (
             EvidenceAssessment(answerability="partial", next_action="paginate"),
@@ -2094,9 +2951,9 @@ async def test_orchestrator_captures_and_paginates_on_switched_active_tab(
         extractor_client=object(),
     )
 
-    assert captured_tab_ids == ["tab-listing"]
+    assert captured_tab_ids == ["tab-listing", "tab-seed"]
     assert advanced_tab_ids == ["tab-listing"]
-    assert settled_tab_ids == ["tab-listing"]
+    assert settled_tab_ids == ["tab-listing", "tab-seed"]
     task_result = result.task_results[0]
     expected_tabs = ["tab-seed"]
     if revisit_outcome in {"not_needed", "restored"}:

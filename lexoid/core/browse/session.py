@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from loguru import logger
 from playwright.async_api import Error as _PlaywrightError
+from pydantic import ValidationError
 
 try:
     from patchright.async_api import Error as _PatchrightError
@@ -26,6 +27,7 @@ except ImportError:
     BrowserDriverError = (_PlaywrightError,)
 
 from lexoid.core.browse.schemas import (
+    BrowseErrorCode,
     BrowserAction,
     BrowserActionResult,
     BrowserSnapshot,
@@ -50,10 +52,12 @@ _ACTION_TIMEOUT_MS = 10_000
 # Minimum randomized gap between consecutive page actions to avoid burst patterns.
 _ACTION_GAP_S = (0.8, 1.5)
 # Human-like input: pointer travel in interpolated steps, a short button hold,
-# and per-key gaps instead of instant value injection.
+# and per-key hold + inter-key/word gaps (~80-120 WPM) instead of instant injection.
 _POINTER_STEPS = (8, 20)
 _PRESS_MS = (40.0, 110.0)
-_KEY_GAP_S = (0.04, 0.12)
+_KEY_HOLD_MS = (30.0, 75.0)
+_KEY_GAP_S = (0.06, 0.14)
+_WORD_PAUSE_S = (0.04, 0.12)
 _YOUTUBE_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com"}
 _AD_SKIP_SELECTOR = (
     "#movie_player.ad-showing button:is(.ytp-skip-ad-button, "
@@ -364,11 +368,49 @@ _RECAPTCHA_HOSTS = {
     "recaptcha.net",
     "www.recaptcha.net",
 }
-# A solved hCaptcha/reCAPTCHA widget writes its token into this page-level field.
+_PERIMETERX_HOST_SUFFIXES = (".px-cdn.net", ".px-cloud.net", ".pxchk.net")
+_VERIFICATION_DOM_PROVIDERS = {"perimeterx", "datadome"}
+# Shared budget for one detection pass; calls are normally milliseconds, but a
+# wedged frame or slow challenge load must not stall every action.
+_VERIFICATION_CHECK_TIMEOUT_S = 10.0
+# Solved checkbox widgets write their token into one of these page-level fields.
 _VERIFICATION_SOLVED_JS = """
 () => Array.from(document.querySelectorAll(
-    'textarea[name="h-captcha-response"], textarea[name="g-recaptcha-response"]'
+    'textarea[name="h-captcha-response"], textarea[name="g-recaptcha-response"], input[name="cf-turnstile-response"]'
 )).some(field => field.value.trim().length > 0)
+"""
+# PerimeterX/DataDome modals may render in about:blank or same-origin frames.
+_VERIFICATION_DOM_JS = """
+() => {
+  const isVisible = (el) => {
+    if (!el) return false;
+    const style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
+      return false;
+    }
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  };
+  if (
+    Array.from(
+      document.querySelectorAll(
+        '#px-captcha, #px-captcha-modal, iframe[id*="px-captcha"]'
+      )
+    ).some(isVisible)
+  ) {
+    return 'perimeterx';
+  }
+  if (
+    Array.from(
+      document.querySelectorAll(
+        '#dd-captcha-container, iframe[src*="captcha-delivery.com"]'
+      )
+    ).some(isVisible)
+  ) {
+    return 'datadome';
+  }
+  return null;
+}
 """
 
 
@@ -386,7 +428,27 @@ def _verification_frame(url: str) -> tuple[str, str] | None:
         # The invisible-mode badge is an anchor frame that never asks for input.
         if leaf == "anchor" and parse_qs(parsed.query).get("size") != ["invisible"]:
             return "recaptcha", "checkbox"
+    if host == "challenges.cloudflare.com" and (
+        "/cdn-cgi/challenge-platform/" in parsed.path or "/turnstile/" in parsed.path
+    ):
+        return "turnstile", "checkbox"
+    if (
+        host == "captcha-delivery.com" or host.endswith(".captcha-delivery.com")
+    ) and "/captcha/" in parsed.path:
+        return "datadome", "challenge"
+    if any(host.endswith(suffix) for suffix in _PERIMETERX_HOST_SUFFIXES):
+        return "perimeterx", "challenge"
     return None
+
+
+def _is_perimeterx_block_page(url: str, title: str) -> bool:
+    """Recognize a PerimeterX full-page block, e.g. ``/blocked?...&uuid=...``."""
+    parsed = urlparse(url)
+    if parsed.path.rstrip("/") == "/blocked" and {"uuid", "vid"} & set(
+        parse_qs(parsed.query)
+    ):
+        return True
+    return " ".join(title.split()).casefold() == "robot or human?"
 
 
 def _jitter_point(width: float, height: float) -> tuple[float, float]:
@@ -420,6 +482,7 @@ class GhostBrowserSession(AbstractAsyncContextManager):
         self._effective_mode: str = "fresh"
         self._effective_channel: str | None = None
         self._owned_pages: dict[str, object] = {}
+        self._crashed_pages: list[Any] = []
         self._retained_tabs: set[str] = set()
         self._revisions: dict[str, int] = {}
         self._snapshots: dict[str, BrowserSnapshot] = {}
@@ -523,7 +586,26 @@ class GhostBrowserSession(AbstractAsyncContextManager):
         self._owned_pages[tid] = page
         self._revisions[tid] = 0
         page.on("popup", lambda popup: self._on_popup(tid, popup))
+        page.on("crash", lambda _page: self._on_crash(tid))
         return tid
+
+    def _on_crash(self, tab_id: str) -> None:
+        # A crashed page still reports is_closed() == False; drop it so callers see
+        # TabGoneError and move to another tab.
+        page = self._owned_pages.pop(tab_id, None)
+        self._revisions.pop(tab_id, None)
+        self._retained_tabs.discard(tab_id)
+        if page is not None:
+            self._crashed_pages.append(page)
+            logger.warning("Browser tab {} crashed; treating it as closed", tab_id)
+
+    def _bump_revision(self, tab_id: str) -> bool:
+        """Increment a live tab revision; return False if an await removed the tab."""
+        revision = self._revisions.get(tab_id)
+        if revision is None:
+            return False
+        self._revisions[tab_id] = revision + 1
+        return True
 
     async def open_page(self, url: str) -> OpenTab:
         """Open and navigate a page without adopting user tabs."""
@@ -610,26 +692,51 @@ class GhostBrowserSession(AbstractAsyncContextManager):
         if page is None or page.is_closed():
             raise TabGoneError(tab_id)
         unsolved_checkbox: str | None = None
+        deadline = time.monotonic() + _VERIFICATION_CHECK_TIMEOUT_S
+
+        async def bounded(awaitable):
+            return await asyncio.wait_for(
+                awaitable, max(deadline - time.monotonic(), 0.1)
+            )
+
         for frame in page.frames:
             match = _verification_frame(frame.url)
             if match is None:
                 continue
             try:
-                if not await (await frame.frame_element()).is_visible():
+                element = await bounded(frame.frame_element())
+                if not await bounded(element.is_visible()):
                     continue
-            except BrowserDriverError:
+            except (TimeoutError, *BrowserDriverError):
                 continue
             provider, kind = match
             if kind == "challenge":
                 return provider
             unsolved_checkbox = provider
-        if unsolved_checkbox is None:
-            return None
+        if unsolved_checkbox is not None:
+            try:
+                solved = await bounded(page.evaluate(_VERIFICATION_SOLVED_JS))
+            except (TimeoutError, *BrowserDriverError):
+                solved = False
+            if not solved:
+                return unsolved_checkbox
         try:
-            solved = await page.evaluate(_VERIFICATION_SOLVED_JS)
-        except BrowserDriverError:
-            solved = False
-        return None if solved else unsolved_checkbox
+            title = await bounded(page.title())
+        except (TimeoutError, *BrowserDriverError):
+            title = ""
+        if _is_perimeterx_block_page(page.url, title):
+            return "perimeterx"
+        try:
+            dom_provider = await bounded(page.evaluate(_VERIFICATION_DOM_JS))
+        except (TimeoutError, *BrowserDriverError):
+            logger.debug("Verification DOM check did not complete on tab {}", tab_id)
+            dom_provider = None
+        if (
+            isinstance(dom_provider, str)
+            and dom_provider in _VERIFICATION_DOM_PROVIDERS
+        ):
+            return dom_provider
+        return None
 
     async def tab(self, tab_id: str) -> OpenTab:
         """Return metadata for an active owned tab or raise ``TabGoneError``."""
@@ -682,7 +789,8 @@ class GhostBrowserSession(AbstractAsyncContextManager):
             url, wait_until="domcontentloaded", timeout=self._config.timeout_ms
         )
         await self._settle_page(page)
-        self._revisions[tab_id] += 1
+        if not self._bump_revision(tab_id):
+            raise TabGoneError(tab_id)
         return await self.tab(tab_id)
 
     async def content(self, tab_id: str) -> str:
@@ -789,7 +897,8 @@ class GhostBrowserSession(AbstractAsyncContextManager):
                 )
                 if page.is_closed():
                     raise TabGoneError(tab_id) from error
-                self._revisions[tab_id] += 1
+                if not self._bump_revision(tab_id):
+                    raise TabGoneError(tab_id)
                 await self._settle_page(page)
         raise TabGoneError(tab_id)
 
@@ -810,8 +919,7 @@ class GhostBrowserSession(AbstractAsyncContextManager):
         except BrowserDriverError as error:
             logger.debug("No ad skip on {}: {}", tab_id, type(error).__name__)
             return False
-        self._revisions[tab_id] += 1
-        return True
+        return self._bump_revision(tab_id)
 
     async def _capture_snapshot(self, tab_id: str, page: Any) -> BrowserSnapshot:
         locator = page.locator("button, a, input, select, textarea, [role]")
@@ -820,10 +928,13 @@ class GhostBrowserSession(AbstractAsyncContextManager):
         # Batched handles are only trusted when the DOM did not change between calls.
         if len(batch) != len(entries):
             batch = None
-        revision = self._revisions[tab_id]
+        revision = self._revisions.get(tab_id)
+        if revision is None:
+            raise TabGoneError(tab_id)
         snapshot_id = f"snapshot-{uuid4().hex}"
         refs = []
         handles: dict[str, Any] = {}
+        invalid_count = 0
         for entry in entries:
             if (
                 not entry.get("visible", True)
@@ -839,8 +950,8 @@ class GhostBrowserSession(AbstractAsyncContextManager):
             )
             if handle is None:
                 continue
-            refs.append(
-                ElementRef(
+            try:
+                element = ElementRef(
                     ref=ref,
                     snapshot_id=snapshot_id,
                     tab_id=tab_id,
@@ -868,8 +979,18 @@ class GhostBrowserSession(AbstractAsyncContextManager):
                     field_context=entry.get("field_context"),
                     in_modal=bool(entry.get("in_modal", False)),
                 )
-            )
+            except ValidationError:
+                # One odd page element (e.g. parked offscreen) must not abort the snapshot.
+                invalid_count += 1
+                continue
+            refs.append(element)
             handles[ref] = handle
+        if invalid_count:
+            logger.debug(
+                "Skipped {} snapshot element(s) that failed validation on tab {}",
+                invalid_count,
+                tab_id,
+            )
         digest = hashlib.sha256(repr(entries).encode("utf-8")).hexdigest()
         viewport = await page.evaluate(_SNAPSHOT_STATE_JS)
         snapshot = BrowserSnapshot(
@@ -925,10 +1046,15 @@ class GhostBrowserSession(AbstractAsyncContextManager):
         )
 
     async def _type_keys(self, page, text: str) -> None:
-        """Type into the focused element one key at a time."""
-        for char in text:
-            await page.keyboard.type(char)
-            await asyncio.sleep(random.uniform(*_KEY_GAP_S))
+        """Type into the focused element one key at a time with human-like pacing."""
+        last = len(text) - 1
+        for index, char in enumerate(text):
+            await page.keyboard.type(char, delay=random.uniform(*_KEY_HOLD_MS))
+            if index < last:
+                gap = random.uniform(*_KEY_GAP_S)
+                if char == " ":
+                    gap += random.uniform(*_WORD_PAUSE_S)
+                await asyncio.sleep(gap)
 
     async def _replace_text(self, page, handle, text: str) -> None:
         """Focus by clicking, clear any existing value, then type the new value."""
@@ -1087,6 +1213,17 @@ class GhostBrowserSession(AbstractAsyncContextManager):
             return BrowserActionResult(success=False, outcome=str(error)[:1000])
         if action.kind != "wait":
             await self._settle_page(page)
+        if (
+            snapshot.tab_id not in self._owned_pages
+            or snapshot.tab_id not in self._revisions
+        ):
+            return BrowserActionResult(
+                success=False,
+                outcome="tab closed",
+                error_code=BrowseErrorCode.TAB_GONE,
+                before_url=before_url,
+                after_url=page.url,
+            )
         self._last_action_at = time.monotonic()
         opened_tab_id: str | None = None
         opened_url: str | None = None
@@ -1135,7 +1272,14 @@ class GhostBrowserSession(AbstractAsyncContextManager):
                 opened_tab_id = popup_tab_id
                 opened_url = popup_url
                 reused_existing_tab = False
-        self._revisions[snapshot.tab_id] += 1
+        if not self._bump_revision(snapshot.tab_id):
+            return BrowserActionResult(
+                success=False,
+                outcome="tab closed",
+                error_code=BrowseErrorCode.TAB_GONE,
+                before_url=before_url,
+                after_url=page.url,
+            )
         return BrowserActionResult(
             success=True,
             outcome="action executed (reused existing tab)"
@@ -1155,6 +1299,13 @@ class GhostBrowserSession(AbstractAsyncContextManager):
         for tab_id, page in list(self._owned_pages.items()):
             if tab_id not in self._retained_tabs and not page.is_closed():
                 await page.close()
+        for page in self._crashed_pages:
+            try:
+                if not page.is_closed():
+                    await page.close()
+            except BrowserDriverError as error:
+                logger.debug("Could not close crashed tab: {}", error)
+        self._crashed_pages.clear()
 
     async def advance_to_next_result_page(self, tab_id: str) -> bool:
         """Click a standard enabled next-page control, returning whether one existed."""
@@ -1182,6 +1333,7 @@ class GhostBrowserSession(AbstractAsyncContextManager):
                 await locator.scroll_into_view_if_needed()
                 await locator.click(timeout=5_000, force=True)
                 await self._settle_page(page)
-                self._revisions[tab_id] += 1
+                if not self._bump_revision(tab_id):
+                    raise TabGoneError(tab_id)
                 return True
         return False

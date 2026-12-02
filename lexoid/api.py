@@ -7,7 +7,7 @@ from concurrent.futures import ProcessPoolExecutor
 from enum import Enum
 from functools import wraps
 from glob import glob
-from time import time
+from time import monotonic, time
 from typing import Any, Dict, List, Optional, Type, Union
 
 from lexoid.core.browse.agents import plan_task
@@ -123,6 +123,7 @@ async def browse(
     For unrestricted tasks starting with a search provider, the permitted
     fallbacks are Bing, Brave, and DuckDuckGo; Google is not a fallback.
     """
+    started_monotonic = monotonic()
     cfg = BrowseModelConfig.from_value(model_config)
     resolved_models = {
         role: cfg.for_role(role)
@@ -193,6 +194,7 @@ async def browse(
             else None
         ),
         synthesizer_options=cfg.options_for_role("synthesizer"),
+        started_monotonic=started_monotonic,
     )
 
 

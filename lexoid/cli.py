@@ -593,10 +593,22 @@ def schema(
     help="Maximum pages to capture for evidence (default: 5)",
 )
 @click.option(
+    "--max-duration-s",
+    type=click.FloatRange(min=0.001, max=7_200.0),
+    default=None,
+    help="Maximum wall-clock duration for the whole browse job in seconds (default: 600)",
+)
+@click.option(
     "--timeout-ms",
     type=click.IntRange(min=1_000, max=300_000),
     default=None,
     help="Per-operation browser timeout in milliseconds (default: 60000)",
+)
+@click.option(
+    "--verification-timeout-ms",
+    type=click.IntRange(min=1_000, max=300_000),
+    default=None,
+    help="Time to wait for human verification in milliseconds (default: 120000)",
 )
 @click.option(
     "--default-search-url",
@@ -624,7 +636,9 @@ def browse(
     mute_audio,
     max_steps,
     max_pages,
+    max_duration_s,
     timeout_ms,
+    verification_timeout_ms,
     default_search_url,
     verbose,
 ):
@@ -635,13 +649,17 @@ def browse(
         model_config = resolve_browse_model_config(model, model_config_file)
         output_path = validate_output_path(output)
 
-        limit_kwargs: dict[str, int] = {}
+        limit_kwargs: dict[str, int | float] = {}
         if max_steps is not None:
             limit_kwargs["max_steps"] = max_steps
         if max_pages is not None:
             limit_kwargs["max_pages"] = max_pages
+        if max_duration_s is not None:
+            limit_kwargs["max_duration_s"] = max_duration_s
         if timeout_ms is not None:
             limit_kwargs["timeout_ms"] = timeout_ms
+        if verification_timeout_ms is not None:
+            limit_kwargs["verification_timeout_ms"] = verification_timeout_ms
         limits = BrowseLimits(**limit_kwargs) if limit_kwargs else None
 
         click.echo("🔄 Running web-operator task...", err=True)
