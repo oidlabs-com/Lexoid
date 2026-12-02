@@ -153,6 +153,7 @@ Options:
 * ``--mute-audio / --no-mute-audio``: Mute audio in locally launched browsers (default: muted).
 * ``--max-steps``: Maximum total browser actions (default: ``50``).
 * ``--max-pages``: Maximum pages to capture (default: ``10``).
+* ``--max-duration-s``: Wall-clock budget for the whole browse job in seconds, including planning (default: ``600``; max: ``7200``). Collection stops early enough to return an answer from the evidence captured so far.
 * ``--timeout-ms``: Per-operation timeout in milliseconds (default: ``60000``).
 * ``--verification-timeout-ms``: Maximum wait for a person to complete a verification challenge (default: ``120000``; range: ``1000``–``300000``). On timeout, the navigator may use a permitted alternative or report the site as blocked.
 * ``--default-search-url``: Starting search provider URL for open-ended queries.

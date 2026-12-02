@@ -22,6 +22,8 @@ from loguru import logger
 CATEGORIES = ("Ecommerce & Shopping", "Law and Government")
 DEFAULT_INPUT = Path("evaluate/data/odysseys.json")
 DEFAULT_BROWSER_MODEL = "gpt-6.2-sol"
+# Mirrors the BrowseLimits.max_duration_s upper bound.
+MAX_DEADLINE_SECONDS = 7_200.0
 DEFAULT_PROFILE_DIR = Path(
     os.getenv(
         "ODYSSEYS_SMOKE_PROFILE_DIR",
@@ -162,19 +164,32 @@ def resolve_browse_model_config(model: str | None, config_path: Path | None) -> 
 
 def load_selection(args: argparse.Namespace) -> dict[str, Any]:
     raw = args.input.read_bytes()
-    categories: list[str] = (
-        [] if args.all_categories else args.category or list(CATEGORIES)
-    )
-    source_tasks = json.loads(raw)
-    tasks = select_tasks(source_tasks, categories, args.level)
-    if not tasks:
-        raise ValueError("No tasks match the requested selection")
-    index: tuple[int, int] | None = getattr(args, "index", None)
-    if index is not None:
-        start, stop = index
-        if stop > len(tasks):
-            raise ValueError(f"--index is out of range for {len(tasks)} matching tasks")
-        tasks = tasks[start:stop]
+    source_tasks = validate_tasks(json.loads(raw))
+    task_ids: list[str] | None = getattr(args, "task_id", None)
+    if task_ids:
+        tasks_by_id = {task["task_id"]: task for task in source_tasks}
+        unknown = list(
+            dict.fromkeys(task_id for task_id in task_ids if task_id not in tasks_by_id)
+        )
+        if unknown:
+            raise ValueError(f"Unknown task_id: {', '.join(unknown)}")
+        tasks = [tasks_by_id[task_id] for task_id in dict.fromkeys(task_ids)]
+        level = "all"
+        categories: list[str] = []
+    else:
+        categories = [] if args.all_categories else args.category or list(CATEGORIES)
+        level = args.level
+        tasks = select_tasks(source_tasks, categories, level)
+        if not tasks:
+            raise ValueError("No tasks match the requested selection")
+        index: tuple[int, int] | None = getattr(args, "index", None)
+        if index is not None:
+            start, stop = index
+            if stop > len(tasks):
+                raise ValueError(
+                    f"--index is out of range for {len(tasks)} matching tasks"
+                )
+            tasks = tasks[start:stop]
     return {
         "format_version": 1,
         "dataset": "Odysseys",
@@ -182,7 +197,7 @@ def load_selection(args: argparse.Namespace) -> dict[str, Any]:
         "source_sha256": hashlib.sha256(raw).hexdigest(),
         "source_task_count": len(source_tasks),
         "untagged_source_tasks": sum(not t.get("categories") for t in source_tasks),
-        "level": args.level,
+        "level": level,
         "categories": categories,
         "tasks": tasks,
     }
@@ -276,7 +291,9 @@ async def execute_task(
             args.headful or args.cdp_url
         ):
             browse_kwargs["on_verification_required"] = _ask_person_to_verify
-        async with asyncio.timeout(args.deadline):
+        # The native duration budget ends runs normally; this only catches hangs.
+        hang_guard_s = args.deadline + min(300.0, args.deadline * 0.25)
+        async with asyncio.timeout(hang_guard_s):
             result = await browse(
                 task["confirmed_task"],
                 **browse_kwargs,
@@ -309,6 +326,7 @@ async def run(args: argparse.Namespace) -> bool:
         max_steps=args.max_steps,
         max_steps_per_run=args.max_steps_per_run,
         max_pages=args.max_pages,
+        max_duration_s=args.deadline,
     )
     args.output.mkdir(parents=True, exist_ok=False)
     write_json(args.output / "selection.json", selection)
@@ -536,6 +554,15 @@ def positive_float(value: str) -> float:
     return result
 
 
+def deadline_seconds(value: str) -> float:
+    result = positive_float(value)
+    if result > MAX_DEADLINE_SECONDS:
+        raise argparse.ArgumentTypeError(
+            f"Must be at most {MAX_DEADLINE_SECONDS:g} seconds"
+        )
+    return result
+
+
 def parse_task_index(value: str) -> tuple[int, int] | None:
     if value == "all":
         return None
@@ -570,11 +597,19 @@ def main() -> None:
         command.add_argument(
             "--level", choices=("easy", "medium", "hard", "all"), default="easy"
         )
-        command.add_argument(
+        selection_scope = command.add_mutually_exclusive_group()
+        selection_scope.add_argument(
             "--index",
             type=parse_task_index,
             metavar="all|N|START:STOP",
             help="Select from filtered tasks in dataset order (default: all; zero-based, stop excluded)",
+        )
+        selection_scope.add_argument(
+            "--task-id",
+            action="append",
+            dest="task_id",
+            metavar="ID",
+            help="Run an exact task ID; repeat for multiple tasks",
         )
     runner.add_argument("--output", type=Path, required=True, help="New run directory")
     model_group = runner.add_mutually_exclusive_group()
@@ -609,7 +644,7 @@ def main() -> None:
     runner.add_argument("--max-steps", type=positive_int, default=100)
     runner.add_argument("--max-steps-per-run", type=positive_int, default=20)
     runner.add_argument("--max-pages", type=positive_int, default=20)
-    runner.add_argument("--deadline", type=positive_float, default=600)
+    runner.add_argument("--deadline", type=deadline_seconds, default=600)
     grader = commands.add_parser(
         "grade", help="Grade saved runs using Lexoid's model provider bridge"
     )

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import re
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -29,11 +30,24 @@ from lexoid.core.browse.schemas import (
     NavigationOutcome,
     VerificationRequest,
 )
-from lexoid.core.browse.session import GhostBrowserSession, TabGoneError
+from lexoid.core.browse.session import (
+    BrowserDriverError,
+    GhostBrowserSession,
+    TabGoneError,
+)
 from loguru import logger
 
 TraceEmitter = Callable[[BrowserActionTrace], Awaitable[None]]
-_MAX_OPEN_TABS = 10
+# Bounds concurrent tabs to limit browser memory; captured pages are capped separately.
+_MAX_OPEN_TABS = 20
+# Denial pages state the denial near the top; scanning further invites false matches.
+_ACCESS_DENIAL_SCAN_CHARS = 2_000
+_ACCESS_DENIAL_PATTERN = re.compile(
+    r"access denied|access to this page has been denied|403 forbidden|error 403"
+    r"|error 429|too many requests|unusual traffic|you(?: have|'ve) been blocked"
+    r"|request (?:was )?blocked|are you a robot|verify (?:that )?you are (?:a )?human",
+    re.IGNORECASE,
+)
 # Passive checks may clear on their own; give them one short chance first.
 _VERIFICATION_SETTLE_S = 3.0
 _VERIFICATION_POLL_S = 0.5
@@ -255,6 +269,44 @@ class BrowserToolset:
         activate = getattr(self._session, "activate_tab", None)
         if activate is not None:
             await activate(tab_id)
+
+    async def activate_tab(self, tab_id: str) -> bool:
+        """Activate a live, permitted tab; return whether it is now active."""
+        if self._quarantined:
+            return False
+        if tab_id == self._tab_id:
+            return True
+        try:
+            url = await self._get_tab_url(tab_id)
+        except (TabGoneError, *BrowserDriverError):
+            return False
+        if (
+            not is_allowed_url(url, self._task.allowed_domains)
+            or self.is_blocked_url(url)
+            or self.is_capped_url(url)
+        ):
+            return False
+        previous_tab_id = self._tab_id
+        try:
+            await self._activate(tab_id)
+        except (TabGoneError, *BrowserDriverError):
+            self._tab_id = previous_tab_id
+            return False
+        self._snapshot = None
+        return True
+
+    async def shows_access_denial(self, tab_id: str) -> bool:
+        """Return whether a tab shows a site's access-denial page."""
+        text_content = getattr(self._session, "text_content", None)
+        if text_content is None:
+            return False
+        try:
+            text = await text_content(tab_id)
+        except (TabGoneError, *BrowserDriverError):
+            return False
+        return bool(
+            _ACCESS_DENIAL_PATTERN.search((text or "")[:_ACCESS_DENIAL_SCAN_CHARS])
+        )
 
     async def _get_tab_url(self, tab_id: str) -> str:
         if hasattr(self._session, "tab_url"):
@@ -650,8 +702,13 @@ class BrowserToolset:
             self.verification_required = None
         elif reported in {NavigationOutcome.BLOCKED, NavigationOutcome.TIMEOUT}:
             blocked_url = await self._get_tab_url(self._tab_id)
-            # Keep a more specific verification record for the same source.
-            if self.source_domain(blocked_url) not in self.blocked_sources:
+            # Keep a more specific verification record for the same source, and
+            # block a whole source only when its page denies access.
+            if self.source_domain(
+                blocked_url
+            ) not in self.blocked_sources and await self.shows_access_denial(
+                self._tab_id
+            ):
                 self.record_blocked(blocked_url, reported.value, detail=evidence)
         self.outcome = reported
         self.outcome_evidence = evidence[:1000]

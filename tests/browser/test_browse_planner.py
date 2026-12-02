@@ -43,7 +43,9 @@ async def test_planner_receives_current_date_and_preserves_search_assumptions(
         assert name == "planner"
         assert prompt.endswith(
             f"current_date: 2030-06-01\ndefault_search_url: "
-            f"{agents.DEFAULT_SEARCH_URL}\n\n{query}"
+            f"{agents.DEFAULT_SEARCH_URL}\n"
+            'limits: {"max_duration_s": 600.0, "max_steps": 50, "max_pages": 10}'
+            f"\n\n{query}"
         )
         return json.dumps(
             {

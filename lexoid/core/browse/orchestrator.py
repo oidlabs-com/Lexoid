@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import os
+import time
 from collections.abc import Callable
 from typing import Any
 from urllib.parse import urlparse
@@ -14,6 +15,7 @@ from lexoid.core.browse.agents import (
     assess_page,
     extract_claims,
     navigate_with_tools,
+    next_claim_number,
     synthesize_answer,
 )
 from lexoid.core.browse.collector import CaptureUnstableError, capture_page
@@ -61,6 +63,9 @@ HtmlFetcher = Callable[[str, GhostConfig], tuple[str | None, dict[str, int]]]
 _MAX_CONSECUTIVE_BLOCKED_INVESTIGATIONS = 2
 # Follow-ups one site may take before a multi-site task must move on.
 _MAX_FOLLOWUPS_PER_SOURCE = 4
+_DURATION_BUDGET_WARNING = (
+    "Browse duration budget reached; stopped collecting to leave time for the answer."
+)
 
 
 def _add_usage(left: BrowseUsage, right: BrowseUsage) -> BrowseUsage:
@@ -86,6 +91,9 @@ async def _attribute_block(
         tab = await session.tab(toolset.tab_id)
     except (TabGoneError, *BrowserDriverError):
         return
+    # A navigator's report alone is not proof that the site denied access.
+    if not await toolset.shows_access_denial(toolset.tab_id):
+        return
     toolset.record_blocked(tab.url, outcome.value)
 
 
@@ -93,6 +101,8 @@ def _assessor_context(
     artifacts: list[PageArtifact],
     attempted_objectives: list[str],
     toolset: BrowserToolset,
+    task: BrowseTask,
+    remaining_duration_s: float,
 ) -> AssessorPriorContext:
     return {
         "captured_urls": [item.url for item in artifacts],
@@ -100,6 +110,11 @@ def _assessor_context(
         "navigator_report": toolset.outcome_evidence,
         "blocked_sources": list(toolset.blocked_sources),
         "capped_sources": sorted(toolset.capped_sources),
+        "remaining_duration_s": round(remaining_duration_s),
+        "total_duration_s": task.limits.max_duration_s,
+        "remaining_steps": toolset.remaining_task_actions,
+        "total_steps": task.limits.max_steps,
+        "remaining_pages": max(0, task.limits.max_pages - len(artifacts)),
     }
 
 
@@ -162,6 +177,7 @@ async def _assess_artifact(
                     "next_action": ["paginate", "investigate", "stop"],
                 },
                 "selected": assessment.model_dump(mode="json"),
+                "usage": usage.model_dump(mode="json"),
             },
         )
     )
@@ -172,6 +188,58 @@ async def _assess_artifact(
         assessment.model_dump(mode="json"),
     )
     return assessment, claims, assessment_warnings, usage
+
+
+async def _extract_round_claims(
+    client: ChatClient,
+    role_options: dict[str, Any] | None,
+    task: BrowseTask,
+    round_artifacts: list[PageArtifact],
+    artifacts: list[PageArtifact],
+    claims: list[EvidenceClaim],
+    gaps: list[str],
+    publisher: BrowseEventPublisher,
+) -> tuple[list[EvidenceClaim], BrowseUsage]:
+    """Extract claims from several new pages concurrently and add them to ``claims``."""
+    results = await asyncio.gather(
+        *(
+            extract_claims(
+                client,
+                [artifact],
+                task,
+                prior_gaps=gaps,
+                role_options=role_options,
+            )
+            for artifact in round_artifacts
+        )
+    )
+    usage = BrowseUsage()
+    claim_number = next_claim_number(claims)
+    new_claims: list[EvidenceClaim] = []
+    for page_claims, page_usage in results:
+        usage = _add_usage(usage, page_usage)
+        for claim in page_claims:
+            # Each extraction numbers from claim-1; IDs must stay unique per task.
+            new_claims.append(
+                claim.model_copy(update={"claim_id": f"claim-{claim_number}"})
+            )
+            claim_number += 1
+    claims = validated_claims(claims + new_claims, artifacts)
+    await publisher.emit(
+        BrowserActionTrace(
+            event="decision",
+            task_id=task.task_id,
+            metadata={
+                "role": "extractor",
+                "state_ref": {
+                    "artifact_ids": [item.artifact_id for item in round_artifacts]
+                },
+                "selected": {"claims_proposed": len(new_claims)},
+                "usage": usage.model_dump(mode="json"),
+            },
+        )
+    )
+    return claims, usage
 
 
 def _validate_assessment(
@@ -402,6 +470,7 @@ async def run_task(
     extractor_options: dict[str, Any] | None = None,
     synthesizer_client: ChatClient | None = None,
     synthesizer_options: dict[str, Any] | None = None,
+    started_monotonic: float | None = None,
 ) -> BrowseResult:
     """Capture one allowlisted page and return a typed, grounded task result.
 
@@ -413,8 +482,22 @@ async def run_task(
 
     ``on_verification_required`` is awaited when a hCaptcha or reCAPTCHA challenge
     blocks a visible browser; without it, or when headless, the task is blocked.
+
+    ``started_monotonic`` lets callers count work done before this call, such as
+    planning, against ``limits.max_duration_s``.
     """
     task = task.model_copy(deep=True)
+    deadline_monotonic = (
+        started_monotonic if started_monotonic is not None else time.monotonic()
+    ) + task.limits.max_duration_s
+    synthesis_reserve_s = min(180.0, task.limits.max_duration_s * 0.20)
+
+    def remaining_duration_s() -> float:
+        return max(0.0, deadline_monotonic - time.monotonic())
+
+    def in_synthesis_reserve() -> bool:
+        return remaining_duration_s() <= synthesis_reserve_s
+
     publisher = BrowseEventPublisher(event_listener)
     await publisher.emit(
         BrowserActionTrace(
@@ -680,6 +763,8 @@ async def run_task(
                             ]
                         new_pages = 0
                         assessed_sufficient = False
+                        round_artifacts: list[PageArtifact] = []
+                        decision_artifact: PageArtifact | None = None
                         for target in capture_targets:
                             if len(artifacts) >= task.limits.max_pages:
                                 break
@@ -721,8 +806,38 @@ async def run_task(
                             seen_hashes.add(artifact.content_hash)
                             artifacts.append(artifact)
                             new_pages += 1
-                            if effective_assessor_client is None:
-                                continue
+                            round_artifacts.append(artifact)
+                            if is_active:
+                                decision_artifact = artifact
+                        # One full assessment per round; other new pages only add claims.
+                        # Pages captured too late to assess still stay evidence.
+                        if (
+                            round_artifacts
+                            and effective_assessor_client is not None
+                            and not in_synthesis_reserve()
+                        ):
+                            decision_artifact = decision_artifact or round_artifacts[-1]
+                            other_artifacts = [
+                                item
+                                for item in round_artifacts
+                                if item is not decision_artifact
+                            ]
+                            if other_artifacts:
+                                claims, extract_usage = await _extract_round_claims(
+                                    extractor_client or effective_assessor_client,
+                                    (
+                                        extractor_options
+                                        if extractor_client is not None
+                                        else effective_assessor_options
+                                    ),
+                                    task,
+                                    other_artifacts,
+                                    artifacts,
+                                    claims,
+                                    gaps,
+                                    publisher,
+                                )
+                                agent_usage = _add_usage(agent_usage, extract_usage)
                             (
                                 assessment,
                                 claims,
@@ -732,12 +847,16 @@ async def run_task(
                                 effective_assessor_client,
                                 effective_assessor_options,
                                 task,
-                                artifact,
+                                decision_artifact,
                                 artifacts,
                                 claims,
                                 gaps,
                                 _assessor_context(
-                                    artifacts, attempted_objectives, toolset
+                                    artifacts,
+                                    attempted_objectives,
+                                    toolset,
+                                    task,
+                                    remaining_duration_s(),
                                 ),
                                 publisher,
                             )
@@ -745,11 +864,15 @@ async def run_task(
                             warnings.extend(assessment_warnings)
                             candidate_assessments = assessment.candidates
                             gaps = assessment.gaps
-                            if assessment.answerability == "sufficient":
-                                assessed_sufficient = True
-                                break
+                            assessed_sufficient = (
+                                assessment.answerability == "sufficient"
+                            )
                         if assessed_sufficient:
                             stop_reason = "sufficient"
+                            break
+                        if in_synthesis_reserve():
+                            stop_reason = "budget_exhausted"
+                            warnings.append(_DURATION_BUDGET_WARNING)
                             break
                         if new_pages == 0:
                             stop_reason = "no_progress"
@@ -922,6 +1045,21 @@ async def run_task(
                             else:
                                 await session.settle(toolset.tab_id)
                                 continue
+                        if (
+                            assessment is not None
+                            and assessment.next_action == "paginate"
+                            and assessment.paginate_url
+                        ):
+                            listing_tab_id = next(
+                                (
+                                    tab_id
+                                    for tab_id, captured_url in captured_tab_urls.items()
+                                    if captured_url == assessment.paginate_url
+                                ),
+                                None,
+                            )
+                            if listing_tab_id is not None:
+                                await toolset.activate_tab(listing_tab_id)
                         if not await session.advance_to_next_result_page(
                             toolset.tab_id
                         ):
@@ -973,7 +1111,10 @@ async def run_task(
                     seen_hashes.add(artifact.content_hash)
                     captured_tab_ids.add(tab.tab_id)
                     artifacts.append(artifact)
-                    if effective_assessor_client is not None:
+                    if (
+                        effective_assessor_client is not None
+                        and not in_synthesis_reserve()
+                    ):
                         (
                             assessment,
                             claims,
@@ -987,7 +1128,13 @@ async def run_task(
                             artifacts,
                             claims,
                             gaps,
-                            _assessor_context(artifacts, attempted_objectives, toolset),
+                            _assessor_context(
+                                artifacts,
+                                attempted_objectives,
+                                toolset,
+                                task,
+                                remaining_duration_s(),
+                            ),
                             publisher,
                         )
                         agent_usage = _add_usage(agent_usage, assess_usage)

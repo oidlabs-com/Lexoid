@@ -460,6 +460,8 @@ def test_browse_options_markdown(monkeypatch):
             "25",
             "--max-pages",
             "3",
+            "--max-duration-s",
+            "240",
             "--timeout-ms",
             "30000",
             "--verification-timeout-ms",
@@ -483,6 +485,7 @@ def test_browse_options_markdown(monkeypatch):
     assert kwargs["limits"] == BrowseLimits(
         max_steps=25,
         max_pages=3,
+        max_duration_s=240.0,
         timeout_ms=30000,
         verification_timeout_ms=45000,
     )

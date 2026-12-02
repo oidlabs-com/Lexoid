@@ -158,6 +158,8 @@ class EvidenceAssessment(BaseModel):
     # Required when next_action is "investigate": what the navigator should do
     # next, e.g. "open the first record and confirm the attorney field".
     objective: str = Field(default="", max_length=2_000)
+    # Captured results-page URL to advance when next_action is "paginate".
+    paginate_url: str = Field(default="", max_length=8_192)
     candidates: list[CandidateAssessment] = Field(default_factory=list, max_length=100)
 
 
@@ -335,6 +337,7 @@ class BrowseLimits(BaseModel):
     max_pages: int = Field(default=10, ge=1, le=100)
     max_snapshot_chars: int = Field(default=20_000, ge=1_000, le=200_000)
     max_artifact_chars: int = Field(default=100_000, ge=1_000, le=2_000_000)
+    max_duration_s: float = Field(default=600.0, gt=0, le=7_200.0)
     timeout_ms: int = Field(default=60_000, ge=1_000, le=300_000)
     verification_timeout_ms: int = Field(default=120_000, ge=1_000, le=300_000)
 

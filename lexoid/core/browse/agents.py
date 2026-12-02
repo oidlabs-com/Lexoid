@@ -81,6 +81,12 @@ controls, labels, or selectors.
 In `strategy`:
 - `intent`: Concise statement of the operational goal, clarifying requested action, scope, and relationship.
 - `approach`: 2 to 5 high-level operational phases to reach and verify the goal. Leave empty if trivial.
+  `limits` is the whole task's budget. When the request asks for many items or for a
+  produced output (such as a document, sheet, form, or list) that the budget may not
+  fully cover, order `approach` so the output is created early and updated as items
+  are verified, with additional items best-effort. The budget changes order only:
+  never reduce requested counts, facts, constraints, filters, coverage, or
+  `completion_criteria` to fit it; at most note the time risk in `assumptions`.
 - `navigation_guidance`: At most 5 conditional heuristics for the navigator (stating condition + action, e.g. "if an attorney-specific field exists, prefer it"). Execution is non-interactive: never instruct the navigator to ask the user questions. Keep guidance conditional and capability-level; never invent button labels, CSS selectors, or mandatory sequences before seeing page observations. Leave empty if none.
 - `assumptions`: Explicit operational interpretations made about request ambiguities. For public exploratory/comparison searches only, choose concrete defaults for omitted operational parameters needed to search (e.g. representative future travel dates matching the requested duration, or party size). Use `current_date` for future dates and record the exact values here so all steps use the same values. Never put assumed values into filters or requested facts. Never guess entity or record identifiers, personal/business/account details, or eligibility inputs. Never override user-supplied values or constraints. Leave empty if none.
 Do not pad strategy fields; leave lists empty when not needed. Return JSON only."""
@@ -107,6 +113,8 @@ the requested search provider(s), never a fallback provider, but observed direct
 result links may lead to external source pages. For domain_only, stay within the
 initially allowed domains and do not open external links. If a permitted source
 is blocked by CAPTCHA or remains inaccessible, do not bypass it or change scope.
+A control you cannot use is not a blocked site: skip that step or use another
+page on the same site.
 When the task needs several sites, a block on one site does not end the task:
 skip that site, continue with the remaining sites, and report blocked only when
 no remaining site can make progress; name each blocked site in report_outcome.
@@ -298,7 +306,10 @@ evidence yet. After **two** unsuccessful follow-up objectives for one requested
 source fail to find the requested item or a relevant match, record the remaining
 gap and move to another requested source; continue investigating a source when
 an exact or relevant match was found and requested details remain unresolved.
-Stop when no useful permitted objective remains.
+Stop when no useful permitted objective remains. When `remaining_budget` shows
+less than a quarter of `total_duration_s` or `total_steps` left, stop expanding
+evidence collection and prefer verified wrap-up actions (such as completing the
+requested output) over new searches.
 `navigator_report` is the navigator's account of how the current page was
 reached, such as the search query form used. Use it as context for judging
 result coverage and ordering, never as evidence for claims or hard filters.
@@ -346,7 +357,9 @@ one JSON object: {"claims": [{"text":...,"quote":...,"artifact_id":...,
 "assessment":"supported|mixed|unsupported","claim_ids":["claim-1"]}],
 "missing_facts":["..."]}], "answerability": "sufficient|partial|insufficient",
 "gaps": ["..."], "next_action": "paginate|investigate|stop",
-"next_action_reason": "...", "objective": "..."}.
+"next_action_reason": "...", "objective": "...", "paginate_url": "..."}.
+When proposing "paginate", set `paginate_url` to the URL from `captured_urls` of
+the results page whose next page should be captured; otherwise leave it empty.
 Use existing prior claim IDs as given. New claims receive sequential IDs starting
 at `next_claim_id`; refer to those IDs in candidate judgments. Every candidate
 judgment must reference claim IDs that support it. Candidate source URLs must
@@ -383,9 +396,15 @@ class AssessorPriorContext(TypedDict):
     navigator_report: NotRequired[str]
     blocked_sources: NotRequired[list[str]]
     capped_sources: NotRequired[list[str]]
+    remaining_duration_s: NotRequired[float]
+    total_duration_s: NotRequired[float]
+    remaining_steps: NotRequired[int]
+    total_steps: NotRequired[int]
+    remaining_pages: NotRequired[int]
 
 
-def _next_claim_number(prior_claims: list[EvidenceClaim]) -> int:
+def next_claim_number(prior_claims: list[EvidenceClaim]) -> int:
+    """Return the next unused numeric suffix for ``claim-N`` identifiers."""
     numbers = [
         int(match.group(1))
         for claim in prior_claims
@@ -684,7 +703,16 @@ async def plan_task(
 
     planner_input = (
         f"current_date: {datetime.now(timezone.utc).date().isoformat()}\n"
-        f"default_search_url: {default_search_url}\n\n{query}"
+        f"default_search_url: {default_search_url}\n"
+        "limits: "
+        + json.dumps(
+            {
+                "max_duration_s": limits.max_duration_s,
+                "max_steps": limits.max_steps,
+                "max_pages": limits.max_pages,
+            }
+        )
+        + f"\n\n{query}"
     )
     task, usage = await _run_json_agent_with_repair(
         client,
@@ -864,21 +892,21 @@ async def extract_claims(
     artifacts: list[PageArtifact],
     task: BrowseTask | None = None,
     *,
+    prior_gaps: list[str] | None = None,
     role_options: dict[str, Any] | None = None,
 ) -> tuple[list[EvidenceClaim], BrowseUsage]:
     """Use the extractor role to produce artifact-anchored evidence claims."""
     sections = []
     if task is not None:
-        sections.append(
-            "Task (trusted): "
-            + json.dumps(
-                {
-                    "subject": task.subject,
-                    "requested_facts": task.requested_facts,
-                    "constraints": task.constraints.model_dump(mode="json"),
-                }
-            )
-        )
+        task_payload: dict[str, Any] = {
+            "subject": task.subject,
+            "requested_facts": task.requested_facts,
+            "completion_criteria": task.completion_criteria,
+            "constraints": task.constraints.model_dump(mode="json"),
+        }
+        if prior_gaps:
+            task_payload["prior_gaps"] = prior_gaps
+        sections.append("Task (trusted): " + json.dumps(task_payload))
     sections.extend(
         f"artifact_id={artifact.artifact_id}\nurl={artifact.url}\n"
         f"truncated={artifact.truncated}\ntext={artifact.text}"
@@ -948,7 +976,18 @@ async def assess_page(
         "capped_sources": (
             prior_context.get("capped_sources", []) if prior_context else []
         ),
-        "next_claim_id": f"claim-{_next_claim_number(prior_claims)}",
+        "remaining_budget": (
+            {
+                "duration_s": prior_context["remaining_duration_s"],
+                "total_duration_s": prior_context.get("total_duration_s"),
+                "steps": prior_context.get("remaining_steps"),
+                "total_steps": prior_context.get("total_steps"),
+                "pages": prior_context.get("remaining_pages"),
+            }
+            if prior_context and "remaining_duration_s" in prior_context
+            else None
+        ),
+        "next_claim_id": f"claim-{next_claim_number(prior_claims)}",
         "prior_gaps": prior_gaps,
         "new_artifact": {
             "artifact_id": artifact.artifact_id,
@@ -957,7 +996,7 @@ async def assess_page(
             "text": artifact.text,
         },
     }
-    offset = _next_claim_number(prior_claims) - 1
+    offset = next_claim_number(prior_claims) - 1
 
     def _parse(raw: str) -> tuple[EvidenceAssessment, list[EvidenceClaim]]:
         payload = _json_object(raw)
@@ -977,6 +1016,7 @@ async def assess_page(
                 "next_action": payload.get("next_action", "stop"),
                 "next_action_reason": payload.get("next_action_reason", ""),
                 "objective": payload.get("objective", ""),
+                "paginate_url": payload.get("paginate_url") or "",
                 "candidates": payload.get("candidates", []),
             }
         )
