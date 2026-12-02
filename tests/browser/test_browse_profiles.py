@@ -2114,13 +2114,24 @@ async def test_leave_blocked_tab_switches_to_unblocked_allowlisted_tab():
             "no_next_action",
             "repeated an investigation objective",
         ),
+        (
+            "unchanged",
+            [None, "Check B", "Check C detail"],
+            ["b.test"],
+            "blocked",
+            "skipping that source",
+        ),
     ],
 )
 async def test_blocked_source_does_not_end_multi_site_task(
     monkeypatch, scenario, expected_objectives, expected_blocked, expected_stop, warning
 ):
     from lexoid.core.browse import orchestrator
-    from lexoid.core.browse.schemas import EvidenceAssessment, PageArtifact
+    from lexoid.core.browse.schemas import (
+        EvidenceAssessment,
+        EvidenceClaim,
+        PageArtifact,
+    )
 
     class _Session(_FinalTabsMixin):
         current_url = "https://a.test/"
@@ -2154,6 +2165,7 @@ async def test_blocked_source_does_not_end_multi_site_task(
     destinations = {
         "Check B": "https://b.test/blocked",
         "Check C": "https://c.test/blocked",
+        "Check C detail": "https://c.test/detail",
         "Check A detail": "https://a.test/detail",
     }
 
@@ -2176,8 +2188,8 @@ async def test_blocked_source_does_not_end_multi_site_task(
             artifact_id=f"artifact-{index}",
             url=session.current_url,
             tab_id=tab_id,
-            content_hash=f"hash-{index}",
-            text=f"Page {index}",
+            content_hash=("stable" if scenario == "unchanged" else f"hash-{index}"),
+            text=("Page" if scenario == "unchanged" else f"Page {index}"),
         )
 
     monkeypatch.setattr(orchestrator, "capture_page", capture)
@@ -2186,19 +2198,36 @@ async def test_blocked_source_does_not_end_multi_site_task(
         "cap": ["Check B", "Check C", "Check A detail"],
         "repeat": ["Check B", "Check B"],
         "repeat_success": ["Check A detail", "Check A detail"],
+        "unchanged": ["Check B", "Check C detail"],
     }[scenario]
     seen_blocked: list[list[str]] = []
+    seen_attempted: list[list[str]] = []
 
-    async def assess(_client, _task, _artifact, *_args, prior_context, **_kwargs):
+    async def assess(_client, _task, artifact, *_args, prior_context, **_kwargs):
         seen_blocked.append(prior_context["blocked_sources"])
+        seen_attempted.append(prior_context["attempted_objectives"])
         objective = next_objectives.pop(0)
+        is_replan = scenario == "unchanged" and len(seen_blocked) == 2
+        new_claims = (
+            [
+                EvidenceClaim(
+                    claim_id=f"claim-{len(seen_blocked)}",
+                    text="The page contains Page.",
+                    quote="Not on the page" if is_replan else "Page",
+                    artifact_id=artifact.artifact_id,
+                    source_url=artifact.url,
+                )
+            ]
+            if scenario == "unchanged"
+            else []
+        )
         return (
             EvidenceAssessment(
-                answerability="partial",
+                answerability="sufficient" if is_replan else "partial",
                 next_action="investigate" if objective else "stop",
                 objective=objective or "",
             ),
-            [],
+            new_claims,
             BrowseUsage(),
         )
 
@@ -2224,6 +2253,12 @@ async def test_blocked_source_does_not_end_multi_site_task(
     assert task_result.status is BrowseTerminalState.LIMIT_REACHED
     assert seen_blocked[0] == []
     assert seen_blocked[1] == (["b.test"] if expected_blocked else [])
+    if scenario == "unchanged":
+        assert len(seen_blocked) == 2
+        assert "Check B -> blocked" in seen_attempted[1]
+        assert task_result.coverage.pages_captured == 1
+        assert task_result.coverage.answerability == "partial"
+        assert len(task_result.claims) == 1
     assert any(warning in w for w in result.warnings)
     assert any("Source b.test was not covered" in w for w in result.warnings) is bool(
         expected_blocked

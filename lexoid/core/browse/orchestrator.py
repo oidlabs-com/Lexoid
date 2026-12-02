@@ -141,6 +141,8 @@ async def _assess_artifact(
     gaps: list[str],
     prior_context: AssessorPriorContext,
     publisher: BrowseEventPublisher,
+    *,
+    decision_only: bool = False,
 ) -> tuple[EvidenceAssessment, list[EvidenceClaim], list[str], BrowseUsage]:
     """Assess one captured page and return the validated cumulative state."""
     assessment, new_claims, usage = await assess_page(
@@ -152,6 +154,8 @@ async def _assess_artifact(
         prior_context=prior_context,
         role_options=role_options,
     )
+    if decision_only:
+        new_claims = []
     validated_new_claims = validated_claims(new_claims, artifacts)
     claims = validated_claims(claims + new_claims, artifacts)
     assessment, assessment_warnings = _validate_assessment(
@@ -730,6 +734,7 @@ async def run_task(
                     }
                     multi_site = len(seed_sources) > 1
                     captured_tab_urls: dict[str, str] = {}
+                    replan_pending = False
                     for index in range(max_iterations):
                         if not await toolset.ensure_live_tab():
                             stop_reason = "blocked"
@@ -763,6 +768,7 @@ async def run_task(
                             ]
                         new_pages = 0
                         assessed_sufficient = False
+                        replanned_from_evidence = False
                         round_artifacts: list[PageArtifact] = []
                         decision_artifact: PageArtifact | None = None
                         for target in capture_targets:
@@ -811,12 +817,22 @@ async def run_task(
                                 decision_artifact = artifact
                         # One full assessment per round; other new pages only add claims.
                         # Pages captured too late to assess still stay evidence.
+                        replan_from_existing = (
+                            not round_artifacts and replan_pending and bool(artifacts)
+                        )
                         if (
-                            round_artifacts
+                            (round_artifacts or replan_from_existing)
                             and effective_assessor_client is not None
                             and not in_synthesis_reserve()
                         ):
-                            decision_artifact = decision_artifact or round_artifacts[-1]
+                            decision_artifact = decision_artifact or (
+                                round_artifacts[-1]
+                                if round_artifacts
+                                else artifacts[-1]
+                            )
+                            replan_pending = False
+                            replanned_from_evidence = replan_from_existing
+                            previous_assessment = assessment
                             other_artifacts = [
                                 item
                                 for item in round_artifacts
@@ -859,9 +875,25 @@ async def run_task(
                                     remaining_duration_s(),
                                 ),
                                 publisher,
+                                decision_only=replan_from_existing,
                             )
                             agent_usage = _add_usage(agent_usage, assess_usage)
                             warnings.extend(assessment_warnings)
+                            # A replan picks the next step; it cannot change what is proven.
+                            if replan_from_existing and previous_assessment is not None:
+                                replanned: EvidenceAssessment = assessment.model_copy(
+                                    update={
+                                        "answerability": previous_assessment.answerability,
+                                        "candidates": previous_assessment.candidates,
+                                        "gaps": list(
+                                            dict.fromkeys(
+                                                previous_assessment.gaps
+                                                + assessment.gaps
+                                            )
+                                        )[:20],
+                                    }
+                                )
+                                assessment = replanned
                             candidate_assessments = assessment.candidates
                             gaps = assessment.gaps
                             assessed_sufficient = (
@@ -874,7 +906,7 @@ async def run_task(
                             stop_reason = "budget_exhausted"
                             warnings.append(_DURATION_BUDGET_WARNING)
                             break
-                        if new_pages == 0:
+                        if new_pages == 0 and not replanned_from_evidence:
                             stop_reason = "no_progress"
                             break
                         if assessment is not None and assessment.next_action == "stop":
@@ -1023,6 +1055,7 @@ async def run_task(
                                     "skipping that source and continuing with other "
                                     "permitted sources."
                                 )
+                                replan_pending = True
                                 continue
                             consecutive_blocked = 0
                             if (

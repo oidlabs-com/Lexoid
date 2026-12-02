@@ -655,9 +655,9 @@ async def test_verification_prompt_stops_listening_after_timeout(monkeypatch):
 @pytest.mark.live
 @pytest.mark.asyncio
 async def test_end_to_end(tmp_path):
-    if os.getenv("RUN_ODYSSEYS_LIVE_SMOKE") != "1":
+    if os.getenv("RUN_BROWSE_LIVE_TESTS") != "1":
         pytest.skip(
-            "Set RUN_ODYSSEYS_LIVE_SMOKE=1 to run the live browser-and-judge smoke test"
+            "Set RUN_BROWSE_LIVE_TESTS=1 to run the live browser-and-judge smoke test"
         )
 
     example = {
