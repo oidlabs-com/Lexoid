@@ -21,7 +21,11 @@ try:
 except ImportError:  # pragma: no cover - exercised by a clean core install
     Agent = None
 
-from lexoid.core.browse.model_provider import ChatClient, browse_usage_from_response
+from lexoid.core.browse.model_provider import (
+    ChatClient,
+    browse_usage_from_response,
+    default_agent_options,
+)
 from lexoid.core.browse.policy import (
     DEFAULT_SEARCH_URL,
     SEARCH_PROVIDER_HOSTS,
@@ -309,7 +313,10 @@ an exact or relevant match was found and requested details remain unresolved.
 Stop when no useful permitted objective remains. When `remaining_budget` shows
 less than a quarter of `total_duration_s` or `total_steps` left, stop expanding
 evidence collection and prefer verified wrap-up actions (such as completing the
-requested output) over new searches.
+requested output) over new searches. `steps_per_run` is the maximum action budget
+for one navigator run, not the remaining total. When `followups_left` is present,
+it shows remaining multi-site investigations per listed source; a missing source
+is not necessarily capped. Respect `capped_sources` regardless of this mapping.
 `navigator_report` is the navigator's account of how the current page was
 reached, such as the search query form used. Use it as context for judging
 result coverage and ordering, never as evidence for claims or hard filters.
@@ -327,19 +334,23 @@ Make the sufficiency and follow-up decisions separately:
     cannot establish sufficiency. Keep incomplete extra candidates from
     disqualifying an otherwise sufficient requested result.
 - Next record or evidence goal: when more evidence could change the result,
-    select the highest-priority unresolved candidate and one concrete missing
-    fact that could resolve it; use that as the single `objective` for
-    `investigate`. Prefer facts that determine whether the candidate qualifies.
-    If the shortfall is the number of records, ask to reveal more matching
-    records. Use `paginate` when another result page is already reachable, and
+    if the requested record count is unmet and several distinct uncaptured
+    candidate links are visible on one source, request a bounded batch in one
+    `investigate` objective. Size the batch for remaining pages, steps, and the
+    per-run step limit, leaving resources for other requested work. Ask the
+    navigator to open each record's detail page in a separate tab so it can be
+    captured; required facts are checked from those captures. Otherwise select the highest-priority
+    unresolved candidate and the missing facts needed to determine whether it
+    qualifies. If more candidates are needed, ask to reveal matching records.
+    Use `paginate` when another result page is already reachable, and
     `investigate` when a browser interaction is needed. Do not repeat an
     attempted objective. Use `stop` only when the requested evidence and coverage
     are sufficient or no permitted action is likely to add relevant evidence.
 If evidence is ambiguous, keep answerability partial or insufficient and state
 the specific unresolved evidence goal instead of guessing. Propose exactly one next action:
 "paginate" to capture another already-reachable result page, "investigate" to
-send the navigator a specific bounded objective (e.g. open one record and
-confirm a named field, or retry the search) when reaching more evidence needs
+send the navigator a specific bounded objective (e.g. open one record or a
+batch of records and confirm their fields, or retry the search) when evidence needs
 browser interaction beyond turning the page, or "stop" when no further action
 is expected to add relevant evidence or coverage is already sufficient. When
 many more matching records are still needed, prefer an "investigate" objective
@@ -401,6 +412,8 @@ class AssessorPriorContext(TypedDict):
     remaining_steps: NotRequired[int]
     total_steps: NotRequired[int]
     remaining_pages: NotRequired[int]
+    steps_per_run: NotRequired[int]
+    followups_left: NotRequired[dict[str, int]]
 
 
 def next_claim_number(prior_claims: list[EvidenceClaim]) -> int:
@@ -417,18 +430,12 @@ def task_from_query(query: str, limits: BrowseLimits) -> BrowseTask:
     """Create a conservative task only when the query supplies an HTTPS URL or domain."""
     seeds = extract_query_sources(query)
     if not seeds:
-        raise ValueError(
-            "clarification_needed: browse requires an explicit https URL or domain"
-        )
+        raise ValueError("clarification_needed: browse requires an explicit https URL or domain")
     allowed_domains = derive_allowed_domains(seeds)
     if not allowed_domains:
         raise ValueError("clarification_needed: supplied URL has no hostname")
-    providers_only = all(
-        normalize_domain(seed) in SEARCH_PROVIDER_HOSTS for seed in seeds
-    )
-    source_scope = SourceScope(
-        mode="search_provider_only" if providers_only else "domain_only"
-    )
+    providers_only = all(normalize_domain(seed) in SEARCH_PROVIDER_HOSTS for seed in seeds)
+    source_scope = SourceScope(mode="search_provider_only" if providers_only else "domain_only")
     return BrowseTask(
         seed_urls=seeds,
         subject=query,
@@ -497,9 +504,7 @@ def validate_planned_task(
         url = validate_seed_url(item["url"])
         source_text = item.get("source_text", "").strip()
         if not source_text or not _contains_normalized(query, source_text):
-            raise ValueError(
-                f"planner inferred seed without source text in query: {source_text}"
-            )
+            raise ValueError(f"planner inferred seed without source text in query: {source_text}")
         validated_inferred.append(
             InferredSeed(
                 url=url,
@@ -521,9 +526,7 @@ def validate_planned_task(
         if extracted_sources:
             raise ValueError("planner omitted a user-supplied source")
         if source_scope.restricted:
-            raise ValueError(
-                "clarification_needed: restricted source scope requires a named source"
-            )
+            raise ValueError("clarification_needed: restricted source scope requires a named source")
         default_seed = validate_seed_url(default_search_url)
         if normalize_domain(default_seed) not in SEARCH_PROVIDER_HOSTS:
             raise ValueError("default_search_url must use a supported search provider")
@@ -545,35 +548,23 @@ def validate_planned_task(
         if source_scope.mode == "search_provider_only" and not any(
             normalize_domain(seed) in SEARCH_PROVIDER_HOSTS for seed in all_seeds
         ):
-            raise ValueError(
-                "search-provider-only scope requires a search provider seed"
-            )
+            raise ValueError("search-provider-only scope requires a search provider seed")
         if source_scope.mode == "domain_only":
             restricted_seeds = extract_query_sources(evidence)
             restricted_seeds.extend(
-                seed.url
-                for seed in validated_inferred
-                if _contains_normalized(evidence, seed.source_text)
+                seed.url for seed in validated_inferred if _contains_normalized(evidence, seed.source_text)
             )
             restricted_domains = derive_allowed_domains(restricted_seeds)
             if not restricted_domains or any(
-                not any(
-                    domain == permitted or domain.endswith(f".{permitted}")
-                    for permitted in restricted_domains
-                )
+                not any(domain == permitted or domain.endswith(f".{permitted}") for permitted in restricted_domains)
                 for domain in computed_allowed_domains
             ):
-                raise ValueError(
-                    "domain-only source scope includes a domain outside the restriction"
-                )
+                raise ValueError("domain-only source scope includes a domain outside the restriction")
 
     if payload.get("allowed_domains"):
         for domain in payload["allowed_domains"]:
             norm_d = normalize_domain(domain)
-            if not any(
-                norm_d == cd or norm_d.endswith(f".{cd}")
-                for cd in computed_allowed_domains
-            ):
+            if not any(norm_d == cd or norm_d.endswith(f".{cd}") for cd in computed_allowed_domains):
                 raise ValueError("planner invented an allowed domain")
 
     task = BrowseTask(
@@ -591,8 +582,7 @@ def validate_planned_task(
     )
     if not extracted_sources and not validated_inferred:
         task.warnings.append(
-            "No starting source was provided; using the configured default "
-            f"search provider {validated_seed_urls[0]}."
+            f"No starting source was provided; using the configured default search provider {validated_seed_urls[0]}."
         )
 
     normalized_query = " ".join(query.split()).lower()
@@ -604,15 +594,10 @@ def validate_planned_task(
         if " ".join(criterion.split()).lower() in normalized_query:
             accepted_criteria.append(criterion)
         else:
-            warning = (
-                "Dropped evaluation criterion not stated by the user: "
-                f"{criterion[:160]}"
-            )
+            warning = f"Dropped evaluation criterion not stated by the user: {criterion[:160]}"
             task.warnings.append(warning)
             logger.warning("{}", warning)
-    task.constraints = task.constraints.model_copy(
-        update={"evaluation_criteria": accepted_criteria}
-    )
+    task.constraints = task.constraints.model_copy(update={"evaluation_criteria": accepted_criteria})
     return task
 
 
@@ -625,45 +610,29 @@ def render_task_plan(task: BrowseTask) -> str:
         f"Intent:\n  {intent}",
     ]
     if task.strategy.approach:
-        approach_lines = "\n".join(
-            f"  {i + 1}. {step}" for i, step in enumerate(task.strategy.approach)
-        )
+        approach_lines = "\n".join(f"  {i + 1}. {step}" for i, step in enumerate(task.strategy.approach))
         lines.append(f"Approach:\n{approach_lines}")
     if task.strategy.navigation_guidance:
-        guidance_lines = "\n".join(
-            f"  - {g}" for g in task.strategy.navigation_guidance
-        )
+        guidance_lines = "\n".join(f"  - {g}" for g in task.strategy.navigation_guidance)
         lines.append(f"Navigation Guidance:\n{guidance_lines}")
     if task.strategy.assumptions:
         assumption_lines = "\n".join(f"  - {a}" for a in task.strategy.assumptions)
         lines.append(f"Assumptions:\n{assumption_lines}")
 
-    filter_strs = [
-        f"{item.field} {item.operator} {item.value!r}"
-        for item in task.constraints.filters
-    ]
+    filter_strs = [f"{item.field} {item.operator} {item.value!r}" for item in task.constraints.filters]
     constraints_part = ", ".join(filter_strs) if filter_strs else "none"
-    lines.append(
-        f"Constraints & Coverage:\n  Filters: {constraints_part}\n"
-        f"  Coverage: {task.constraints.coverage}"
-    )
+    lines.append(f"Constraints & Coverage:\n  Filters: {constraints_part}\n  Coverage: {task.constraints.coverage}")
     if task.constraints.evaluation_criteria:
-        lines.append(
-            "Evaluation Criteria:\n  " + ", ".join(task.constraints.evaluation_criteria)
-        )
+        lines.append("Evaluation Criteria:\n  " + ", ".join(task.constraints.evaluation_criteria))
     target_lines = [f"  Seed URLs: {task.seed_urls}"]
     if task.inferred_seeds:
-        inferred_strs = [
-            f"{s.url} (source: {s.source_text!r}, inferred, not verified)"
-            for s in task.inferred_seeds
-        ]
+        inferred_strs = [f"{s.url} (source: {s.source_text!r}, inferred, not verified)" for s in task.inferred_seeds]
         target_lines.append(f"  Inferred Seeds: {inferred_strs}")
     target_lines.append(f"  Allowed Domains: {task.allowed_domains}")
     if task.source_scope.restricted:
         scope_description = {
             "search_provider_only": (
-                "Only the requested search provider(s); observed result links may "
-                "open external source pages"
+                "Only the requested search provider(s); observed result links may open external source pages"
             ),
             "domain_only": "Only the initially allowed domains; external links are blocked",
         }[task.source_scope.mode]
@@ -705,13 +674,11 @@ async def plan_task(
         f"current_date: {datetime.now(timezone.utc).date().isoformat()}\n"
         f"default_search_url: {default_search_url}\n"
         "limits: "
-        + json.dumps(
-            {
-                "max_duration_s": limits.max_duration_s,
-                "max_steps": limits.max_steps,
-                "max_pages": limits.max_pages,
-            }
-        )
+        + json.dumps({
+            "max_duration_s": limits.max_duration_s,
+            "max_steps": limits.max_steps,
+            "max_pages": limits.max_pages,
+        })
         + f"\n\n{query}"
     )
     task, usage = await _run_json_agent_with_repair(
@@ -735,17 +702,13 @@ async def next_navigation_action(
 ) -> tuple[BrowserAction, BrowseUsage]:
     """Ask the navigator role for one action scoped to the given snapshot."""
     observation = snapshot.model_dump_json(exclude={"content_hash", "truncated"})
-    goal = json.dumps(
-        {
-            "subject": task.subject,
-            "requested_facts": task.requested_facts,
-            "planner_assumptions": task.strategy.assumptions,
-        }
-    )
+    goal = json.dumps({
+        "subject": task.subject,
+        "requested_facts": task.requested_facts,
+        "planner_assumptions": task.strategy.assumptions,
+    })
     prompt = f"Goal (trusted): {goal}\nSnapshot (untrusted page data): {observation}"
-    raw, usage = await _run_json_agent(
-        client, "navigator", _NAVIGATOR_PROMPT, prompt, role_options=role_options
-    )
+    raw, usage = await _run_json_agent(client, "navigator", _NAVIGATOR_PROMPT, prompt, role_options=role_options)
     payload = _json_object(raw)
     if payload.get("kind") == "done":
         return BrowserAction(kind="done"), usage
@@ -772,9 +735,7 @@ async def navigate_with_tools(
     within the cumulative task budget.
     """
     if Agent is None:
-        raise ImportError(
-            "Browse requires optional dependencies. Install with: pip install 'lexoid[browse]'"
-        )
+        raise ImportError("Browse requires optional dependencies. Install with: pip install 'lexoid[browse]'")
     toolset.begin_run()
     configuration = getattr(client, "function_invocation_configuration", None)
     if configuration is not None:
@@ -785,9 +746,7 @@ async def navigate_with_tools(
     tools = toolset.functions()
     instructions = _NAVIGATOR_PROMPT
     if task.strategy.navigation_guidance:
-        planner_guidance = "\n".join(
-            f"- {item}" for item in task.strategy.navigation_guidance
-        )
+        planner_guidance = "\n".join(f"- {item}" for item in task.strategy.navigation_guidance)
         instructions = f"{instructions}\nPlanner navigation guidance (conditional):\n{planner_guidance}"
     if objective:
         instructions = (
@@ -801,9 +760,7 @@ async def navigate_with_tools(
         instructions = f"{instructions}\nInvestigation reason: {reason}"
     if gaps:
         gap_items = "\n".join(f"- {gap}" for gap in gaps)
-        instructions = (
-            f"{instructions}\nUnresolved evidence gaps to address:\n{gap_items}"
-        )
+        instructions = f"{instructions}\nUnresolved evidence gaps to address:\n{gap_items}"
     if prior_attempts:
         # Carries what earlier navigator runs already tried, since each run is
         # a fresh agent with no memory of the previous one.
@@ -815,52 +772,41 @@ async def navigate_with_tools(
     if profile is not None and profile.guidance:
         guidance = "\n".join(f"- {item}" for item in profile.guidance)
         instructions = f"{instructions}\nSite guidance (trusted):\n{guidance}"
-    prompt = json.dumps(
-        {
-            "subject": task.subject,
-            "seed_urls": list(
-                dict.fromkeys(
-                    task.seed_urls + [seed.url for seed in task.inferred_seeds]
-                )
-            ),
-            "allowed_domains": task.allowed_domains,
-            "source_scope": task.source_scope.model_dump(),
-            "fallback_search_domains": toolset.fallback_search_domains,
-            "requested_facts": task.requested_facts,
-            "completion_criteria": [objective]
-            if objective
-            else task.completion_criteria,
-            "task_completion_criteria": task.completion_criteria if objective else [],
-            "open_tabs": json.loads(await toolset.list_tabs()),
-            "constraints": task.constraints.model_dump(mode="json"),
-            "planner_guidance": task.strategy.navigation_guidance,
-            "planner_assumptions": task.strategy.assumptions,
-            "unresolved_gaps": gaps or [],
-            "blocked_sources": [
-                item.model_dump(mode="json", include={"domain", "reason", "provider"})
-                for item in toolset.blocked_sources.values()
-            ],
-            "investigation_reason": reason or "",
-            "remaining_browser_actions": toolset.remaining_actions,
-            "remaining_task_browser_actions": toolset.remaining_task_actions,
-            "initial_observation": json.loads(initial_observation),
-        }
-    )
+    prompt = json.dumps({
+        "subject": task.subject,
+        "seed_urls": list(dict.fromkeys(task.seed_urls + [seed.url for seed in task.inferred_seeds])),
+        "allowed_domains": task.allowed_domains,
+        "source_scope": task.source_scope.model_dump(),
+        "fallback_search_domains": toolset.fallback_search_domains,
+        "requested_facts": task.requested_facts,
+        "completion_criteria": [objective] if objective else task.completion_criteria,
+        "task_completion_criteria": task.completion_criteria if objective else [],
+        "open_tabs": json.loads(await toolset.list_tabs()),
+        "constraints": task.constraints.model_dump(mode="json"),
+        "planner_guidance": task.strategy.navigation_guidance,
+        "planner_assumptions": task.strategy.assumptions,
+        "unresolved_gaps": gaps or [],
+        "blocked_sources": [
+            item.model_dump(mode="json", include={"domain", "reason", "provider"})
+            for item in toolset.blocked_sources.values()
+        ],
+        "investigation_reason": reason or "",
+        "remaining_browser_actions": toolset.remaining_actions,
+        "remaining_task_browser_actions": toolset.remaining_task_actions,
+        "initial_observation": json.loads(initial_observation),
+    })
     logger.debug(
         "Browse navigator tool run started (prompt_chars={}, profile={}, objective={})",
         len(prompt),
         profile.profile_id if profile else None,
         bool(objective),
     )
-    default_options: dict[str, Any] = {"store": False}
-    if role_options:
-        default_options.update(role_options)
     agent = Agent(
         client,
         name="navigator",
         instructions=instructions,
         tools=tools,
-        default_options=default_options,
+        default_options=default_agent_options(client, role_options),
     )
     response = await agent.run(prompt)
     usage = browse_usage_from_response(response)
@@ -908,8 +854,7 @@ async def extract_claims(
             task_payload["prior_gaps"] = prior_gaps
         sections.append("Task (trusted): " + json.dumps(task_payload))
     sections.extend(
-        f"artifact_id={artifact.artifact_id}\nurl={artifact.url}\n"
-        f"truncated={artifact.truncated}\ntext={artifact.text}"
+        f"artifact_id={artifact.artifact_id}\nurl={artifact.url}\ntruncated={artifact.truncated}\ntext={artifact.text}"
         for artifact in artifacts
     )
 
@@ -944,12 +889,8 @@ async def assess_page(
 ) -> tuple[EvidenceAssessment, list[EvidenceClaim], BrowseUsage]:
     """Extract new claims from one page and judge cumulative answerability."""
     captured_urls = prior_context["captured_urls"] if prior_context else []
-    attempted_objectives = (
-        prior_context["attempted_objectives"] if prior_context else []
-    )
-    navigator_report = (
-        prior_context.get("navigator_report", "") if prior_context else ""
-    )
+    attempted_objectives = prior_context["attempted_objectives"] if prior_context else []
+    navigator_report = prior_context.get("navigator_report", "") if prior_context else ""
     payload_in = {
         "task": {
             "subject": task.subject,
@@ -970,12 +911,8 @@ async def assess_page(
         "captured_urls": captured_urls,
         "attempted_objectives": attempted_objectives,
         "navigator_report": navigator_report,
-        "blocked_sources": (
-            prior_context.get("blocked_sources", []) if prior_context else []
-        ),
-        "capped_sources": (
-            prior_context.get("capped_sources", []) if prior_context else []
-        ),
+        "blocked_sources": (prior_context.get("blocked_sources", []) if prior_context else []),
+        "capped_sources": (prior_context.get("capped_sources", []) if prior_context else []),
         "remaining_budget": (
             {
                 "duration_s": prior_context["remaining_duration_s"],
@@ -983,6 +920,8 @@ async def assess_page(
                 "steps": prior_context.get("remaining_steps"),
                 "total_steps": prior_context.get("total_steps"),
                 "pages": prior_context.get("remaining_pages"),
+                "steps_per_run": prior_context.get("steps_per_run"),
+                "followups_left": prior_context.get("followups_left"),
             }
             if prior_context and "remaining_duration_s" in prior_context
             else None
@@ -1004,22 +943,18 @@ async def assess_page(
         if not isinstance(raw_claims, list):
             raise ValueError("assessor output must contain a claims array")
         claims = [
-            EvidenceClaim.model_validate(
-                {"claim_id": f"claim-{offset + index + 1}", **item}
-            )
+            EvidenceClaim.model_validate({"claim_id": f"claim-{offset + index + 1}", **item})
             for index, item in enumerate(raw_claims)
         ]
-        assessment = EvidenceAssessment.model_validate(
-            {
-                "answerability": payload.get("answerability", "insufficient"),
-                "gaps": payload.get("gaps", []),
-                "next_action": payload.get("next_action", "stop"),
-                "next_action_reason": payload.get("next_action_reason", ""),
-                "objective": payload.get("objective", ""),
-                "paginate_url": payload.get("paginate_url") or "",
-                "candidates": payload.get("candidates", []),
-            }
-        )
+        assessment = EvidenceAssessment.model_validate({
+            "answerability": payload.get("answerability", "insufficient"),
+            "gaps": payload.get("gaps", []),
+            "next_action": payload.get("next_action", "stop"),
+            "next_action_reason": payload.get("next_action_reason", ""),
+            "objective": payload.get("objective", ""),
+            "paginate_url": payload.get("paginate_url") or "",
+            "candidates": payload.get("candidates", []),
+        })
         return assessment, claims
 
     (assessment, claims), usage = await _run_json_agent_with_repair(
@@ -1059,9 +994,7 @@ async def synthesize_answer(
     if coverage is not None:
         payload_in["coverage"] = coverage.model_dump(mode="json")
     if candidate_assessments:
-        payload_in["candidate_assessments"] = [
-            item.model_dump(mode="json") for item in candidate_assessments
-        ]
+        payload_in["candidate_assessments"] = [item.model_dump(mode="json") for item in candidate_assessments]
 
     def _parse(
         raw: str,
@@ -1070,11 +1003,7 @@ async def synthesize_answer(
         answer = payload.get("answer")
         claim_ids = payload.get("claim_ids", [])
         assessments = payload.get("assessments", [])
-        if (
-            not isinstance(answer, str)
-            or not isinstance(claim_ids, list)
-            or not isinstance(assessments, list)
-        ):
+        if not isinstance(answer, str) or not isinstance(claim_ids, list) or not isinstance(assessments, list):
             raise TypeError("synthesizer output must contain answer and claim_ids")
         return (
             answer,
@@ -1104,15 +1033,13 @@ async def _run_json_agent(
 ) -> tuple[str, BrowseUsage]:
     """Run a named Agent Framework role and normalize the adapter response."""
     if Agent is None:
-        raise ImportError(
-            "Browse requires optional dependencies. Install with: pip install 'lexoid[browse]'"
-        )
+        raise ImportError("Browse requires optional dependencies. Install with: pip install 'lexoid[browse]'")
     logger.debug("Browse {} agent request started (prompt_chars={})", name, len(prompt))
-    default_options: dict[str, Any] = {"store": False}
-    if role_options:
-        default_options.update(role_options)
     agent = Agent(
-        client, name=name, instructions=instructions, default_options=default_options
+        client,
+        name=name,
+        instructions=instructions,
+        default_options=default_agent_options(client, role_options),
     )
     response = await agent.run(prompt)
     output = response.text or ""
@@ -1152,9 +1079,11 @@ async def _run_json_agent_with_repair(
         nonlocal current_prompt
         error = retry_state.outcome.exception()
         logger.debug("Browse {} output failed validation: {}", name, error)
+        guidance = ""
+        if isinstance(error, json.JSONDecodeError):
+            guidance = " Return one compact, complete object. Keep all required fields and exact quotes."
         current_prompt = (
-            f"{instructions}\nYour prior output was invalid: {error}. "
-            f"Return corrected JSON only.\n{prompt}"
+            f"{instructions}\nYour prior output was invalid: {error}. Return corrected JSON only.{guidance}\n{prompt}"
         )
 
     results: list[_T] = []
@@ -1177,5 +1106,13 @@ async def _run_json_agent_with_repair(
                 output=total_usage.output + usage.output,
                 total=total_usage.total + usage.total,
             )
-            results.append(parse(raw))
+            try:
+                results.append(parse(raw))
+            except json.JSONDecodeError as error:
+                raise json.JSONDecodeError(
+                    f"Browse {name} (attempt {attempt.retry_state.attempt_number}, "
+                    f"{len(raw)} response chars, {usage.output} reported output tokens): {error.msg}",
+                    error.doc,
+                    error.pos,
+                ) from error
     return results[-1], total_usage

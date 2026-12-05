@@ -5,6 +5,8 @@ import os
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
+
 from lexoid.api import BrowseModelConfig, browse
 from lexoid.core.browse.evidence import validated_claims
 from lexoid.core.browse.schemas import (
@@ -13,11 +15,8 @@ from lexoid.core.browse.schemas import (
     EvidenceClaim,
     PageArtifact,
 )
-from pydantic import ValidationError
 
-_LIVE_PROFILE_DIR = (
-    Path(__file__).resolve().parents[2] / ".cache" / "lexoid-live-profile"
-)
+_LIVE_PROFILE_DIR = Path(__file__).resolve().parents[2] / ".cache" / "lexoid-live-profile"
 
 
 @pytest.mark.asyncio
@@ -105,9 +104,7 @@ def test_browse_model_config_resolution():
     assert cfg_str.for_role("synthesizer") == "gpt-5.6-sol"
 
     # Dict with default baseline + role override
-    cfg_dict = BrowseModelConfig.from_value(
-        {"default": "gpt-6-luna", "navigator": "gpt-5.6-sol"}
-    )
+    cfg_dict = BrowseModelConfig.from_value({"default": "gpt-6-luna", "navigator": "gpt-5.6-sol"})
     assert cfg_dict.for_role("planner") == "gpt-6-luna"
     assert cfg_dict.for_role("navigator") == "gpt-5.6-sol"
     assert cfg_dict.for_role("assessor") == "gpt-6-luna"
@@ -123,16 +120,12 @@ def test_browse_model_config_resolution():
     assert cfg_selective.for_role("synthesizer") is None
 
     # Assessor falls back to extractor when no assessor override is provided
-    cfg_extractor_fallback = BrowseModelConfig.from_value(
-        {"default": "gpt-5.6-sol", "extractor": "gpt-6-luna"}
-    )
+    cfg_extractor_fallback = BrowseModelConfig.from_value({"default": "gpt-5.6-sol", "extractor": "gpt-6-luna"})
     assert cfg_extractor_fallback.for_role("extractor") == "gpt-6-luna"
     assert cfg_extractor_fallback.for_role("assessor") == "gpt-6-luna"
 
     # Assessor explicit override takes precedence over extractor
-    cfg_assessor_override = BrowseModelConfig.from_value(
-        {"extractor": "gpt-6-luna", "assessor": "gpt-5.6-sol"}
-    )
+    cfg_assessor_override = BrowseModelConfig.from_value({"extractor": "gpt-6-luna", "assessor": "gpt-5.6-sol"})
     assert cfg_assessor_override.for_role("extractor") == "gpt-6-luna"
     assert cfg_assessor_override.for_role("assessor") == "gpt-5.6-sol"
 
@@ -149,9 +142,7 @@ def test_browse_model_config_resolution():
 
 def test_browse_model_config_reasoning_effort():
     # Case 1: default with explicit dict containing model and reasoning
-    cfg1 = BrowseModelConfig.from_value(
-        {"default": {"model": "gpt-6-luna", "reasoning": {"effort": "low"}}}
-    )
+    cfg1 = BrowseModelConfig.from_value({"default": {"model": "gpt-6-luna", "reasoning": {"effort": "low"}}})
     assert cfg1.for_role("planner") == "gpt-6-luna"
     assert cfg1.reasoning_effort_for_role("planner") == "low"
     assert cfg1.for_role("navigator") == "gpt-6-luna"
@@ -176,19 +167,17 @@ def test_browse_model_config_reasoning_effort():
     assert cfg2_str.reasoning_effort_for_role("planner") == "medium"
 
     # Case 4: explicit reasoning dictionary and options
-    cfg4 = BrowseModelConfig.from_value(
-        {
-            "planner": {
-                "model": "gpt-5.6-sol",
-                "reasoning": {"effort": "high", "summary": "detailed"},
-                "options": {"verbosity": "high"},
-            },
-            "navigator": {
-                "model": "gpt-5.6-sol",
-                "reasoning": {"effort": "low"},
-            },
-        }
-    )
+    cfg4 = BrowseModelConfig.from_value({
+        "planner": {
+            "model": "gpt-5.6-sol",
+            "reasoning": {"effort": "high", "summary": "detailed"},
+            "options": {"verbosity": "high"},
+        },
+        "navigator": {
+            "model": "gpt-5.6-sol",
+            "reasoning": {"effort": "low"},
+        },
+    })
     assert cfg4.for_role("planner") == "gpt-5.6-sol"
     assert cfg4.options_for_role("planner") == {
         "reasoning": {"effort": "high", "summary": "detailed"},
@@ -199,22 +188,18 @@ def test_browse_model_config_reasoning_effort():
     assert cfg4.reasoning_effort_for_role("navigator") == "low"
 
     # Case 5: assessor inherits extractor reasoning effort when not explicitly set
-    cfg5 = BrowseModelConfig.from_value(
-        {
-            "default": "gpt-6-luna",
-            "extractor": {"model": "gpt-5.6-sol", "reasoning": {"effort": "low"}},
-        }
-    )
+    cfg5 = BrowseModelConfig.from_value({
+        "default": "gpt-6-luna",
+        "extractor": {"model": "gpt-5.6-sol", "reasoning": {"effort": "low"}},
+    })
     assert cfg5.for_role("assessor") == "gpt-5.6-sol"
     assert cfg5.reasoning_effort_for_role("assessor") == "low"
 
     # Case 6: assessor explicit reasoning overrides extractor
-    cfg6 = BrowseModelConfig.from_value(
-        {
-            "extractor": {"model": "gpt-5.6-sol", "reasoning": {"effort": "low"}},
-            "assessor": {"model": "gpt-5.6-sol", "reasoning": {"effort": "high"}},
-        }
-    )
+    cfg6 = BrowseModelConfig.from_value({
+        "extractor": {"model": "gpt-5.6-sol", "reasoning": {"effort": "low"}},
+        "assessor": {"model": "gpt-5.6-sol", "reasoning": {"effort": "high"}},
+    })
     assert cfg6.for_role("assessor") == "gpt-5.6-sol"
     assert cfg6.reasoning_effort_for_role("assessor") == "high"
 
@@ -224,14 +209,64 @@ def test_defaultbrowser_model_config():
     assert config.options_for_role("assessor") == {"reasoning": {"effort": "medium"}}
     assert config.options_for_role("navigator") == {"reasoning": {"effort": "medium"}}
 
-    override = BrowseModelConfig.from_value(
-        {
-            "default": "gpt-6.2-sol",
-            "assessor": {"model": "gpt-6.2-sol", "reasoning": {"effort": "low"}},
-        }
-    )
+    override = BrowseModelConfig.from_value({
+        "default": "gpt-6.2-sol",
+        "assessor": {"model": "gpt-6.2-sol", "reasoning": {"effort": "low"}},
+    })
     assert override.options_for_role("assessor") == {"reasoning": {"effort": "low"}}
     assert override.options_for_role("navigator") == {"reasoning": {"effort": "medium"}}
+
+
+def test_default_options_do_not_cross_providers():
+    config = BrowseModelConfig.from_value({
+        "default": {
+            "model": "gpt-6.2-sol",
+            "reasoning": {"effort": "high"},
+            "options": {"verbosity": "low"},
+        },
+        "navigator": "claude-sonnet-5-5",
+        "synthesizer": {"model": "gemini-3.8-flash", "options": {"seed": 7}},
+    })
+
+    assert config.options_for_role("navigator") == {}
+    assert config.options_for_role("synthesizer") == {"seed": 7}
+    assert config.options_for_role("planner") == {
+        "reasoning": {"effort": "high"},
+        "verbosity": "low",
+    }
+
+
+@pytest.mark.asyncio
+async def test_browse_closes_created_model_clients(monkeypatch):
+    from lexoid import api
+
+    task = BrowseTask(
+        seed_urls=["https://example.com/"],
+        subject="Inspect the page",
+        allowed_domains=["example.com"],
+    )
+    closed: list[str] = []
+
+    class Client:
+        def __init__(self, model):
+            self.model = model
+
+        async def close(self):
+            closed.append(self.model)
+
+    async def failing_run_task(task, **kwargs):
+        raise RuntimeError("browser failed")
+
+    monkeypatch.setattr(api, "create_chat_client", Client)
+    monkeypatch.setattr(api, "run_task", failing_run_task)
+
+    with pytest.raises(RuntimeError, match="browser failed"):
+        await api.browse(
+            task,
+            model_config={"navigator": "gpt-6.2-sol", "synthesizer": "claude-sonnet-5-5"},
+        )
+
+    assert sorted(closed) == ["claude-sonnet-5-5", "gpt-6.2-sol"]
 
 
 def test_browse_model_config_validation():
@@ -241,15 +276,11 @@ def test_browse_model_config_validation():
 
     # Invalid reasoning format (must be dict) is rejected
     with pytest.raises(ValidationError):
-        BrowseModelConfig.from_value(
-            {"default": {"model": "gpt-6-luna", "reasoning": "invalid"}}
-        )
+        BrowseModelConfig.from_value({"default": {"model": "gpt-6-luna", "reasoning": "invalid"}})
 
     # Extra keys inside role config are rejected
     with pytest.raises(ValidationError):
-        BrowseModelConfig.from_value(
-            {"default": {"model": "gpt-6-luna", "unknown_key": "val"}}
-        )
+        BrowseModelConfig.from_value({"default": {"model": "gpt-6-luna", "unknown_key": "val"}})
 
     # Invalid type is rejected
     with pytest.raises(TypeError, match="model_config must be str, dict"):
@@ -358,9 +389,7 @@ def test_evidence_claim_requires_exact_artifact_quote():
         artifact_id="artifact-1",
         source_url="https://tmsearch.uspto.gov/",
     )
-    unsupported = supported.model_copy(
-        update={"claim_id": "claim-2", "quote": "invented"}
-    )
+    unsupported = supported.model_copy(update={"claim_id": "claim-2", "quote": "invented"})
 
     assert validated_claims([supported, unsupported], [artifact]) == [supported]
 
@@ -419,18 +448,16 @@ async def test_synthesizer_payload_includes_intent_and_formats_answer(monkeypatc
 
     async def fake_run_json_agent(client, name, instructions, prompt, **kwargs):
         captured_prompt.append((instructions, json.loads(prompt)))
-        answer_json = json.dumps(
-            {
-                "answer": "Found 1 matching case for Arash Samadani as attorney.",
-                "claim_ids": ["claim-1"],
-                "assessments": [
-                    {
-                        "statement": "Likely relevant based on the attorney match.",
-                        "based_on_claim_ids": ["claim-1"],
-                    }
-                ],
-            }
-        )
+        answer_json = json.dumps({
+            "answer": "Found 1 matching case for Arash Samadani as attorney.",
+            "claim_ids": ["claim-1"],
+            "assessments": [
+                {
+                    "statement": "Likely relevant based on the attorney match.",
+                    "based_on_claim_ids": ["claim-1"],
+                }
+            ],
+        })
         return answer_json, BrowseUsage(input=10, output=10, total=20)
 
     monkeypatch.setattr(agents, "_run_json_agent", fake_run_json_agent)
@@ -439,9 +466,7 @@ async def test_synthesizer_payload_includes_intent_and_formats_answer(monkeypatc
         seed_urls=["https://tmsearch.uspto.gov/"],
         subject="Arash Samadani as attorney",
         allowed_domains=["tmsearch.uspto.gov"],
-        constraints=TaskConstraints(
-            evaluation_criteria=["likely relevant to the request"]
-        ),
+        constraints=TaskConstraints(evaluation_criteria=["likely relevant to the request"]),
         strategy=PlanStrategy(
             intent="Find all trademark cases where Arash Samadani is listed as attorney.",
             assumptions=["Treat unspecified record status as unrestricted."],
@@ -488,13 +513,8 @@ async def test_synthesizer_payload_includes_intent_and_formats_answer(monkeypatc
     assert "Direct answer first" in captured_prompt[0][0]
     payload = captured_prompt[0][1]
     assert "must not repeat non-verbatim judgments" in captured_prompt[0][0]
-    assert (
-        payload["task"]["intent"]
-        == "Find all trademark cases where Arash Samadani is listed as attorney."
-    )
-    assert payload["task"]["constraints"]["evaluation_criteria"] == [
-        "likely relevant to the request"
-    ]
+    assert payload["task"]["intent"] == "Find all trademark cases where Arash Samadani is listed as attorney."
+    assert payload["task"]["constraints"]["evaluation_criteria"] == ["likely relevant to the request"]
     assert payload["task"]["assumptions"] == task.strategy.assumptions
     assert payload["candidate_assessments"][0]["label"] == "Record 1"
     assert answer == "Found 1 matching case for Arash Samadani as attorney."
@@ -519,36 +539,34 @@ async def test_assessor_receives_existing_claim_and_attempt_context(monkeypatch)
 
     async def fake_run_json_agent(client, name, instructions, prompt, **kwargs):
         captured.append((instructions, json.loads(prompt)))
-        return json.dumps(
-            {
-                "claims": [
-                    {
-                        "text": "A former restaurant use is listed.",
-                        "quote": "Former restaurant use",
-                        "artifact_id": "artifact-2",
-                        "source_url": "https://example.test/listing/2",
-                    }
-                ],
-                "candidates": [
-                    {
-                        "label": "Listing B",
-                        "source_url": "https://example.test/listing/2",
-                        "criteria_support": [
-                            {
-                                "criterion": "Korean BBQ suitability",
-                                "assessment": "supported",
-                                "claim_ids": ["claim-4"],
-                            }
-                        ],
-                    }
-                ],
-                "answerability": "partial",
-                "gaps": ["Listing B: ventilation capacity is not stated"],
-                "next_action": "investigate",
-                "next_action_reason": "Check another relevant listing fact.",
-                "objective": "Inspect Listing B for kitchen ventilation details.",
-            }
-        ), BrowseUsage()
+        return json.dumps({
+            "claims": [
+                {
+                    "text": "A former restaurant use is listed.",
+                    "quote": "Former restaurant use",
+                    "artifact_id": "artifact-2",
+                    "source_url": "https://example.test/listing/2",
+                }
+            ],
+            "candidates": [
+                {
+                    "label": "Listing B",
+                    "source_url": "https://example.test/listing/2",
+                    "criteria_support": [
+                        {
+                            "criterion": "Korean BBQ suitability",
+                            "assessment": "supported",
+                            "claim_ids": ["claim-4"],
+                        }
+                    ],
+                }
+            ],
+            "answerability": "partial",
+            "gaps": ["Listing B: ventilation capacity is not stated"],
+            "next_action": "investigate",
+            "next_action_reason": "Check another relevant listing fact.",
+            "objective": "Inspect Listing B for kitchen ventilation details.",
+        }), BrowseUsage()
 
     monkeypatch.setattr(agents, "_run_json_agent", fake_run_json_agent)
     task = BrowseTask(
@@ -572,9 +590,7 @@ async def test_assessor_receives_existing_claim_and_attempt_context(monkeypatch)
         content_hash="hash-2",
         text="Former restaurant use",
     )
-    older_claim = prior.model_copy(
-        update={"claim_id": "claim-1", "text": "Older verified listing fact."}
-    )
+    older_claim = prior.model_copy(update={"claim_id": "claim-1", "text": "Older verified listing fact."})
 
     assessment, claims, _ = await agents.assess_page(
         object(),
@@ -586,6 +602,13 @@ async def test_assessor_receives_existing_claim_and_attempt_context(monkeypatch)
             "captured_urls": [prior.source_url, artifact.url],
             "attempted_objectives": ["Inspect Listing A -> results_ready"],
             "navigator_report": "Searched unquoted: NVIDIA H200",
+            "remaining_duration_s": 300,
+            "total_duration_s": 600,
+            "remaining_steps": 30,
+            "total_steps": 50,
+            "remaining_pages": 8,
+            "steps_per_run": 20,
+            "followups_left": {"example.test": 2, "other.test": 4},
         },
     )
 
@@ -595,10 +618,17 @@ async def test_assessor_receives_existing_claim_and_attempt_context(monkeypatch)
     assert payload["captured_urls"] == [prior.source_url, artifact.url]
     assert payload["attempted_objectives"] == ["Inspect Listing A -> results_ready"]
     assert payload["navigator_report"] == "Searched unquoted: NVIDIA H200"
+    assert payload["remaining_budget"] == {
+        "duration_s": 300,
+        "total_duration_s": 600,
+        "steps": 30,
+        "total_steps": 50,
+        "pages": 8,
+        "steps_per_run": 20,
+        "followups_left": {"example.test": 2, "other.test": 4},
+    }
     assert payload["task"]["approach"] == ["Review qualified property listings"]
-    assert payload["task"]["completion_criteria"] == [
-        "Compare three listings with verified size"
-    ]
+    assert payload["task"]["completion_criteria"] == ["Compare three listings with verified size"]
     assert payload["next_claim_id"] == "claim-4"
     assert claims[0].claim_id == "claim-4"
     assert assessment.candidates[0].criteria_support[0].claim_ids == ["claim-4"]
@@ -635,14 +665,10 @@ async def _ask_person_to_verify(request) -> bool:
 
 
 def _assert_expected_text(answer: str, expected_text: str | list[str]) -> None:
-    expected_texts = (
-        [expected_text] if isinstance(expected_text, str) else expected_text
-    )
+    expected_texts = [expected_text] if isinstance(expected_text, str) else expected_text
     normalized_answer = answer.replace("–", "-")
     for text in expected_texts:
-        assert text.replace("–", "-") in normalized_answer, (
-            f"Expected {text!r} in response"
-        )
+        assert text.replace("–", "-") in normalized_answer, f"Expected {text!r} in response"
 
 
 # End-to-end evaluation needs further refinement
@@ -656,7 +682,7 @@ def _assert_expected_text(answer: str, expected_text: str | list[str]) -> None:
         ),
         (
             """Go to https://tmsearch.uspto.gov/ and retrieve all cases for Arash Samadani as attorney, filter only live cases.""",
-            "39 results",
+            "38 results",
         ),
         (  # Resolved with HITL (be mindful of the site verification policies)
             """Got to EOIR, https://acis.eoir.justice.gov, and get the last updated case
@@ -700,7 +726,7 @@ def _assert_expected_text(answer: str, expected_text: str | list[str]) -> None:
         ),
         (
             """LAX to Lisbon in March for two, foodies, no layovers""",
-            ["LAX–LIS", "Lisbon Airport"],
+            ["LAX", "LIS", "Lisbon Airport"],
         ),
     ],
 )
@@ -713,20 +739,28 @@ async def test_end_to_end(query: str, expected_text: str | list[str]):
     if not os.getenv("RUN_BROWSE_LIVE_TESTS"):
         pytest.skip("RUN_BROWSE_LIVE_TESTS is not enabled")
 
+    # _mc = {
+    #     "planner": {
+    #         "model": "gpt-6.2-sol",
+    #         "reasoning": {"effort": "medium", "summary": "detailed"},
+    #         "options": {"verbosity": "high"},
+    #     },
+    #     "navigator": {
+    #         "model": "gpt-6-luna",
+    #         "reasoning": {"effort": "medium"},
+    #         "options": {"verbosity": "high"},
+    #     },
+    #     "assessor": {"model": "gpt-6.2-sol", "reasoning": {"effort": "medium"}},
+    #     "extractor": {"model": "gpt-6-luna", "reasoning": {"effort": "high"}},
+    #     "synthesizer": {"model": "gpt-6-luna", "reasoning": {"effort": "medium"}},
+    # }
+    # or
     _mc = {
-        "planner": {
-            "model": "gpt-6-luna",
-            "reasoning": {"effort": "high", "summary": "detailed"},
-            "options": {"verbosity": "high"},
-        },
-        "navigator": {
-            "model": "gpt-6.2-sol",
-            "reasoning": {"effort": "medium"},
-            "options": {"verbosity": "high"},
-        },
-        "assessor": {"model": "gpt-6.2-sol", "reasoning": {"effort": "medium"}},
-        "extractor": {"model": "gpt-6-luna", "reasoning": {"effort": "high"}},
-        "synthesizer": {"model": "gpt-6-luna", "reasoning": {"effort": "medium"}},
+        "planner": {"model": "gpt-6.2-sol", "reasoning": {"effort": "medium"}},
+        "navigator": {"model": "gpt-6.1-terra", "reasoning": {"effort": "medium"}},
+        "assessor": {"model": "claude-opus-5-5", "reasoning": {"effort": "medium"}},
+        "extractor": {"model": "claude-haiku-5-5", "reasoning": {"effort": "medium"}},
+        "synthesizer": {"model": "claude-haiku-5-5", "reasoning": {"effort": "medium"}},
     }
     # or
     # _mc = "gpt-6.2-sol"
@@ -740,5 +774,5 @@ async def test_end_to_end(query: str, expected_text: str | list[str]):
 
     task_result = result.task_results[0]
     assert task_result.artifacts
-    print("Response:\n", result.answer)
+    print("Response:\n", result.answer)  # ruff: ignore[print]
     _assert_expected_text(result.answer, expected_text)

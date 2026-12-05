@@ -4,15 +4,18 @@ import re
 import tempfile
 import textwrap
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import AsyncExitStack
 from enum import Enum
 from functools import wraps
 from glob import glob
 from time import monotonic, time
 from typing import Any, Dict, List, Optional, Type, Union
 
+from loguru import logger
+
 from lexoid.core.browse.agents import plan_task
 from lexoid.core.browse.events import BrowseEventListener, VerificationHandler
-from lexoid.core.browse.model_provider import create_chat_client
+from lexoid.core.browse.model_provider import ChatClient, create_chat_client
 from lexoid.core.browse.orchestrator import run_task
 from lexoid.core.browse.policy import DEFAULT_SEARCH_URL
 from lexoid.core.browse.schemas import (
@@ -56,7 +59,6 @@ from lexoid.core.utils import (
     router,
     split_pdf,
 )
-from loguru import logger
 
 
 class ParserType(Enum):
@@ -126,8 +128,7 @@ async def browse(
     started_monotonic = monotonic()
     cfg = BrowseModelConfig.from_value(model_config)
     resolved_models = {
-        role: cfg.for_role(role)
-        for role in ("planner", "navigator", "assessor", "extractor", "synthesizer")
+        role: cfg.for_role(role) for role in ("planner", "navigator", "assessor", "extractor", "synthesizer")
     }
     models_to_validate = {
         model
@@ -145,57 +146,49 @@ async def browse(
         try:
             get_api_provider_for_model(model)
         except ValueError as error:
-            raise ValueError(
-                f"{BrowseErrorCode.MODEL_UNSUPPORTED.value}: {model}"
-            ) from error
+            raise ValueError(f"{BrowseErrorCode.MODEL_UNSUPPORTED.value}: {model}") from error
     effective_limits = limits or BrowseLimits()
-    if isinstance(query, BrowseTask):
-        task = query
-    else:
-        planner_model = resolved_models["planner"]
-        client = create_chat_client(planner_model) if planner_model else None
-        task, _ = await plan_task(
-            query,
-            client,
-            effective_limits,
-            role_options=cfg.options_for_role("planner"),
-            default_search_url=default_search_url,
+    async with AsyncExitStack() as clients:
+
+        def role_client(role: str) -> ChatClient | None:
+            model = resolved_models[role]
+            if not model:
+                return None
+            client = create_chat_client(model)
+            close = getattr(client, "close", None)
+            if close is not None:
+                clients.push_async_callback(close)
+            return client
+
+        if isinstance(query, BrowseTask):
+            task = query
+        else:
+            task, _ = await plan_task(
+                query,
+                role_client("planner"),
+                effective_limits,
+                role_options=cfg.options_for_role("planner"),
+                default_search_url=default_search_url,
+            )
+        return await run_task(
+            task,
+            cdp_url=cdp_url,
+            user_data_dir=user_data_dir,
+            channel=channel,
+            headless=headless,
+            mute_audio=mute_audio,
+            event_listener=event_listener,
+            on_verification_required=on_verification_required,
+            navigator_client=role_client("navigator"),
+            navigator_options=cfg.options_for_role("navigator"),
+            assessor_client=role_client("assessor"),
+            assessor_options=cfg.options_for_role("assessor"),
+            extractor_client=role_client("extractor"),
+            extractor_options=cfg.options_for_role("extractor"),
+            synthesizer_client=role_client("synthesizer"),
+            synthesizer_options=cfg.options_for_role("synthesizer"),
+            started_monotonic=started_monotonic,
         )
-    return await run_task(
-        task,
-        cdp_url=cdp_url,
-        user_data_dir=user_data_dir,
-        channel=channel,
-        headless=headless,
-        mute_audio=mute_audio,
-        event_listener=event_listener,
-        on_verification_required=on_verification_required,
-        navigator_client=(
-            create_chat_client(resolved_models["navigator"])
-            if resolved_models["navigator"]
-            else None
-        ),
-        navigator_options=cfg.options_for_role("navigator"),
-        assessor_client=(
-            create_chat_client(resolved_models["assessor"])
-            if resolved_models["assessor"]
-            else None
-        ),
-        assessor_options=cfg.options_for_role("assessor"),
-        extractor_client=(
-            create_chat_client(resolved_models["extractor"])
-            if resolved_models["extractor"]
-            else None
-        ),
-        extractor_options=cfg.options_for_role("extractor"),
-        synthesizer_client=(
-            create_chat_client(resolved_models["synthesizer"])
-            if resolved_models["synthesizer"]
-            else None
-        ),
-        synthesizer_options=cfg.options_for_role("synthesizer"),
-        started_monotonic=started_monotonic,
-    )
 
 
 def retry_with_different_parser_type(func):
@@ -231,9 +224,7 @@ def retry_with_different_parser_type(func):
                     kwargs["parser_type"] = ParserType.LLM_PARSE
                     _set_default_llm_defaults(kwargs)
                     return func(**kwargs)
-                routed_parser_type, model = router(
-                    kwargs["path"], router_priority, autoselect_llm=autoselect_llm
-                )
+                routed_parser_type, model = router(kwargs["path"], router_priority, autoselect_llm=autoselect_llm)
                 if model is not None and kwargs.get("model") is None:
                     kwargs["model"] = model
                 parser_type = ParserType[routed_parser_type]
@@ -248,30 +239,22 @@ def retry_with_different_parser_type(func):
             return func(**kwargs)
         except Exception as e:
             if kwargs.get("retry_on_fail", True) is False:
-                logger.error(
-                    f"Parsing failed with error: {e}. No fallback parser available."
-                )
+                logger.error(f"Parsing failed with error: {e}. No fallback parser available.")
                 raise e
             parse_type = kwargs.get("parser_type")
             routed = kwargs.get("routed", False)
             if parse_type == ParserType.LLM_PARSE and routed:
-                logger.warning(
-                    f"LLM_PARSE failed with error: {e}. Retrying with STATIC_PARSE."
-                )
+                logger.warning(f"LLM_PARSE failed with error: {e}. Retrying with STATIC_PARSE.")
                 kwargs["parser_type"] = ParserType.STATIC_PARSE
                 kwargs["routed"] = False
                 return func(**kwargs)
             elif parse_type == ParserType.STATIC_PARSE and routed:
-                logger.warning(
-                    f"STATIC_PARSE failed with error: {e}. Retrying with LLM_PARSE."
-                )
+                logger.warning(f"STATIC_PARSE failed with error: {e}. Retrying with LLM_PARSE.")
                 kwargs["parser_type"] = ParserType.LLM_PARSE
                 kwargs["routed"] = False
                 return func(**kwargs)
             else:
-                logger.error(
-                    f"Parsing failed with error: {e}. No fallback parser available."
-                )
+                logger.error(f"Parsing failed with error: {e}. No fallback parser available.")
                 raise e
 
     return wrapper
@@ -298,9 +281,7 @@ def parse_chunk(path: str, parser_type: ParserType, **kwargs) -> Dict:
             - token_usage: Dictionary containing token usage statistics
             - parser_used: Which parser was actually used
     """
-    kwargs["start"] = (
-        int(os.path.basename(path).split("_")[1]) - 1 if kwargs.get("split") else 0
-    )
+    kwargs["start"] = int(os.path.basename(path).split("_")[1]) - 1 if kwargs.get("split") else 0
     if parser_type == ParserType.STATIC_PARSE:
         logger.debug("Using static parser")
         result = parse_static_doc(path, **kwargs)
@@ -318,9 +299,7 @@ def parse_chunk(path: str, parser_type: ParserType, **kwargs) -> Dict:
             if seg.get("metadata") and "page" in seg.get("metadata", {})
         ]
         if pages:
-            logger.debug(
-                f"Completed parsing pages: {pages} for file: {os.path.basename(path)}"
-            )
+            logger.debug(f"Completed parsing pages: {pages} for file: {os.path.basename(path)}")
     except Exception as e:
         # Non-fatal: logging should not break parsing
         logger.warning(f"Failed to log parsed page numbers: {e}")
@@ -344,9 +323,7 @@ def parse_chunk(path: str, parser_type: ParserType, **kwargs) -> Dict:
     return result
 
 
-def parse_chunk_list(
-    file_paths: List[str], parser_type: ParserType, kwargs: Dict
-) -> Dict:
+def parse_chunk_list(file_paths: List[str], parser_type: ParserType, kwargs: Dict) -> Dict:
     """
     Parses a list of files using the specified parser type.
 
@@ -437,20 +414,12 @@ def parse(
 
     if type(parser_type) is str:
         parser_type = ParserType[parser_type]
-    if (
-        parser_type == ParserType.LLM_PARSE
-        and kwargs.get("api_provider") == "ollama"
-        and max_processes != 1
-    ):
+    if parser_type == ParserType.LLM_PARSE and kwargs.get("api_provider") == "ollama" and max_processes != 1:
         logger.warning(
-            "Ollama local inference does not support Lexoid multiprocess fanout well. "
-            "Forcing max_processes=1."
+            "Ollama local inference does not support Lexoid multiprocess fanout well. Forcing max_processes=1."
         )
         max_processes = 1
-    if (
-        path.lower().endswith((".doc", ".docx"))
-        and parser_type != ParserType.STATIC_PARSE
-    ):
+    if path.lower().endswith((".doc", ".docx")) and parser_type != ParserType.STATIC_PARSE:
         as_pdf = True
     if path.lower().endswith(".xlsx") and parser_type == ParserType.LLM_PARSE:
         logger.warning("LLM_PARSE does not support .xlsx files. Using STATIC_PARSE.")
@@ -478,23 +447,15 @@ def parse(
                 logger.debug("Converting webpage to PDF...")
                 path = convert_to_pdf(path, pdf_path)
             else:
-                logger.debug(
-                    "Parsing webpage without converting to PDF with recursive reading"
-                )
+                logger.debug("Parsing webpage without converting to PDF with recursive reading")
                 return recursive_read_html(path, depth, ghost_opts=ghost_opts)
 
-        assert is_supported_file_type(path), (
-            f"Unsupported file type {os.path.splitext(path)[1]}"
-        )
+        assert is_supported_file_type(path), f"Unsupported file type {os.path.splitext(path)[1]}"
 
         if "image" in get_file_type(path):
             # Resize image if too large
-            max_dimension = kwargs.get(
-                "max_image_dimension", DEFAULT_MAX_IMAGE_DIMENSION
-            )
-            path = resize_image_if_needed(
-                path, max_dimension=max_dimension, tmpdir=temp_dir
-            )
+            max_dimension = kwargs.get("max_image_dimension", DEFAULT_MAX_IMAGE_DIMENSION)
+            path = resize_image_if_needed(path, max_dimension=max_dimension, tmpdir=temp_dir)
 
         if as_pdf and not path.lower().endswith(".pdf"):
             pdf_path = os.path.join(temp_dir, "converted.pdf")
@@ -522,10 +483,7 @@ def parse(
             split_files = sorted(glob(os.path.join(split_dir, "*.pdf")))
 
             chunk_size = max(1, len(split_files) // max_processes)
-            file_chunks = [
-                split_files[i : i + chunk_size]
-                for i in range(0, len(split_files), chunk_size)
-            ]
+            file_chunks = [split_files[i : i + chunk_size] for i in range(0, len(split_files), chunk_size)]
 
             process_args = [(chunk, parser_type, kwargs) for chunk in file_chunks]
 
@@ -533,9 +491,7 @@ def parse(
                 chunk_results = [parse_chunk_list(*args) for args in process_args]
             else:
                 with ProcessPoolExecutor(max_workers=max_processes) as executor:
-                    chunk_results = list(
-                        executor.map(parse_chunk_list, *zip(*process_args))
-                    )
+                    chunk_results = list(executor.map(parse_chunk_list, *zip(*process_args)))
 
             # Combine results from all chunks
             result = {
@@ -548,16 +504,10 @@ def parse(
                 "token_usage": {
                     "input": sum(r["token_usage"]["input"] for r in chunk_results),
                     "output": sum(r["token_usage"]["output"] for r in chunk_results),
-                    "llm_page_count": sum(
-                        r["token_usage"]["llm_page_count"] for r in chunk_results
-                    ),
+                    "llm_page_count": sum(r["token_usage"]["llm_page_count"] for r in chunk_results),
                     "total": sum(r["token_usage"]["total"] for r in chunk_results),
                 },
-                "parsers_used": [
-                    parser
-                    for r in chunk_results
-                    for parser in r.get("parsers_used", [])
-                ],
+                "parsers_used": [parser for r in chunk_results for parser in r.get("parsers_used", [])],
             }
 
         if "api_cost_mapping" in kwargs and "token_usage" in result:
@@ -578,15 +528,10 @@ def parse(
                 token_usage = result["token_usage"]
                 token_cost = {
                     "input": token_usage["input"] * api_cost["input"] / 1_000_000,
-                    "input-image": api_cost.get("input-image", 0)
-                    * token_usage.get("llm_page_count", 0),
+                    "input-image": api_cost.get("input-image", 0) * token_usage.get("llm_page_count", 0),
                     "output": token_usage["output"] * api_cost["output"] / 1_000_000,
                 }
-                token_cost["total"] = (
-                    token_cost["input"]
-                    + token_cost["input-image"]
-                    + token_cost["output"]
-                )
+                token_cost["total"] = token_cost["input"] + token_cost["input-image"] + token_cost["output"]
                 result["token_cost"] = token_cost
 
         if as_pdf:
@@ -700,9 +645,7 @@ def parse_with_schema(
     if fill_single_schema:
         if "api" in kwargs:
             del kwargs["api"]
-        response = parse(
-            path, parser_type=ParserType.LLM_PARSE, api=api, model=model, **kwargs
-        )
+        response = parse(path, parser_type=ParserType.LLM_PARSE, api=api, model=model, **kwargs)
         content = response["raw"]
         user_prompt += f"\n\nDocument content:\n<content>\n{content}\n</content>\n\nPlease parse the entire document and return a single JSON instance that conforms to the provided schema."
         resp_dict = create_response(
