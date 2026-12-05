@@ -16,8 +16,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from evaluate.judge_view import build_judge_view
 from loguru import logger
+
+from evaluate.judge_view import build_judge_view
 
 CATEGORIES = ("Ecommerce & Shopping", "Law and Government")
 DEFAULT_INPUT = Path("evaluate/data/odysseys.json")
@@ -73,9 +74,7 @@ def read_json(path: Path) -> Any:
 def write_json(path: Path, value: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(
-        json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
+    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     temporary.replace(path)
 
 
@@ -127,15 +126,14 @@ def select_tasks(tasks: Any, categories: list[str], level: str) -> list[dict[str
 
 
 def selection_digest(selection: dict[str, Any]) -> str:
-    return hashlib.sha256(
-        json.dumps(selection, sort_keys=True, ensure_ascii=False).encode()
-    ).hexdigest()
+    return hashlib.sha256(json.dumps(selection, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
 def resolve_browse_model_config(model: str | None, config_path: Path | None) -> Any:
     """Resolve the browser model shorthand or validate a Lexoid model config file."""
-    from lexoid.core.browse.schemas import BrowseModelConfig
     from pydantic import ValidationError
+
+    from lexoid.core.browse.schemas import BrowseModelConfig
 
     if config_path is None:
         return BrowseModelConfig(default=model or DEFAULT_BROWSER_MODEL)
@@ -143,23 +141,15 @@ def resolve_browse_model_config(model: str | None, config_path: Path | None) -> 
     try:
         config_data = json.loads(config_path.read_text(encoding="utf-8"))
     except OSError as error:
-        raise ValueError(
-            f"Could not read browser model config {config_path}: {error}"
-        ) from error
+        raise ValueError(f"Could not read browser model config {config_path}: {error}") from error
     except json.JSONDecodeError as error:
-        raise ValueError(
-            f"Invalid JSON in browser model config {config_path}: {error}"
-        ) from error
+        raise ValueError(f"Invalid JSON in browser model config {config_path}: {error}") from error
     if not isinstance(config_data, dict):
-        raise TypeError(
-            f"Browser model config {config_path} must contain a JSON object"
-        )
+        raise TypeError(f"Browser model config {config_path} must contain a JSON object")
     try:
         return BrowseModelConfig.model_validate(config_data)
     except ValidationError as error:
-        raise ValueError(
-            f"Invalid browser model config {config_path}: {error}"
-        ) from error
+        raise ValueError(f"Invalid browser model config {config_path}: {error}") from error
 
 
 def load_selection(args: argparse.Namespace) -> dict[str, Any]:
@@ -168,9 +158,7 @@ def load_selection(args: argparse.Namespace) -> dict[str, Any]:
     task_ids: list[str] | None = getattr(args, "task_id", None)
     if task_ids:
         tasks_by_id = {task["task_id"]: task for task in source_tasks}
-        unknown = list(
-            dict.fromkeys(task_id for task_id in task_ids if task_id not in tasks_by_id)
-        )
+        unknown = list(dict.fromkeys(task_id for task_id in task_ids if task_id not in tasks_by_id))
         if unknown:
             raise ValueError(f"Unknown task_id: {', '.join(unknown)}")
         tasks = [tasks_by_id[task_id] for task_id in dict.fromkeys(task_ids)]
@@ -186,9 +174,7 @@ def load_selection(args: argparse.Namespace) -> dict[str, Any]:
         if index is not None:
             start, stop = index
             if stop > len(tasks):
-                raise ValueError(
-                    f"--index is out of range for {len(tasks)} matching tasks"
-                )
+                raise ValueError(f"--index is out of range for {len(tasks)} matching tasks")
             tasks = tasks[start:stop]
     return {
         "format_version": 1,
@@ -206,14 +192,8 @@ def load_selection(args: argparse.Namespace) -> dict[str, Any]:
 def select(args: argparse.Namespace) -> None:
     selection = load_selection(args)
     tasks = selection["tasks"]
-    print(
-        json.dumps(
-            {key: value for key, value in selection.items() if key != "tasks"}, indent=2
-        )
-    )
-    print(
-        f"Selected {len(tasks)} tasks / {sum(len(t['rubrics']) for t in tasks)} rubrics"
-    )
+    print(json.dumps({key: value for key, value in selection.items() if key != "tasks"}, indent=2))
+    print(f"Selected {len(tasks)} tasks / {sum(len(t['rubrics']) for t in tasks)} rubrics")
 
 
 async def _read_line(prompt: str) -> str:
@@ -241,10 +221,7 @@ async def _read_line(prompt: str) -> str:
 
 async def _ask_person_to_verify(request: Any) -> bool:
     """Wait for a person to complete a visible-browser verification challenge."""
-    prompt = (
-        f"Complete the {request.provider} check at {request.url}, "
-        "then press Enter (or type 'skip'): "
-    )
+    prompt = f"Complete the {request.provider} check at {request.url}, then press Enter (or type 'skip'): "
     try:
         response = await _read_line(prompt)
     except EOFError:
@@ -287,9 +264,7 @@ async def execute_task(
             browse_kwargs["user_data_dir"] = args.user_data_dir
         if getattr(args, "channel", None) is not None:
             browse_kwargs["channel"] = args.channel
-        if getattr(args, "interactive_verification", True) and (
-            args.headful or args.cdp_url
-        ):
+        if getattr(args, "interactive_verification", True) and (args.headful or args.cdp_url):
             browse_kwargs["on_verification_required"] = _ask_person_to_verify
         # The native duration budget ends runs normally; this only catches hangs.
         hang_guard_s = args.deadline + min(300.0, args.deadline * 0.25)
@@ -318,9 +293,7 @@ async def run(args: argparse.Namespace) -> bool:
     from lexoid.api import browse
     from lexoid.core.browse.schemas import BrowseLimits
 
-    model_config = resolve_browse_model_config(
-        args.model, getattr(args, "model_config_file", None)
-    )
+    model_config = resolve_browse_model_config(args.model, getattr(args, "model_config_file", None))
 
     limits = BrowseLimits(
         max_steps=args.max_steps,
@@ -342,13 +315,10 @@ async def run(args: argparse.Namespace) -> bool:
             "deadline_seconds": args.deadline,
             "headless": not args.headful,
             "interactive_verification": bool(
-                getattr(args, "interactive_verification", True)
-                and (args.headful or args.cdp_url)
+                getattr(args, "interactive_verification", True) and (args.headful or args.cdp_url)
             ),
             "browser_mode": (
-                "cdp"
-                if args.cdp_url
-                else ("persistent" if getattr(args, "user_data_dir", None) else "owned")
+                "cdp" if args.cdp_url else ("persistent" if getattr(args, "user_data_dir", None) else "owned")
             ),
             "channel": getattr(args, "channel", None) or "auto",
             "adaptation": "Original prompt only; website metadata not injected; no policy overrides",
@@ -381,9 +351,7 @@ def validate_judgment(value: Any) -> dict[str, Any]:
 
 def parse_judgment_response(response: str) -> dict[str, Any]:
     response = response.strip()
-    fenced = re.fullmatch(
-        r"```(?:json)?\s*(.*?)\s*```", response, flags=re.IGNORECASE | re.DOTALL
-    )
+    fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", response, flags=re.IGNORECASE | re.DOTALL)
     if fenced:
         response = fenced.group(1)
     return validate_judgment(json.loads(response))
@@ -396,10 +364,7 @@ def aggregate(tasks: list[dict[str, Any]], grades: dict[str, Any]) -> dict[str, 
     perfect_lower = perfect_upper = 0
     for task in tasks:
         task_grades = grades.get(task["task_id"], {})
-        verdicts = [
-            task_grades.get(rubric_id, {}).get("verdict", "needs_review")
-            for rubric_id in task["rubrics"]
-        ]
+        verdicts = [task_grades.get(rubric_id, {}).get("verdict", "needs_review") for rubric_id in task["rubrics"]]
         yes = verdicts.count("pass")
         no = verdicts.count("fail")
         unknown = len(verdicts) - yes - no
@@ -557,9 +522,7 @@ def positive_float(value: str) -> float:
 def deadline_seconds(value: str) -> float:
     result = positive_float(value)
     if result > MAX_DEADLINE_SECONDS:
-        raise argparse.ArgumentTypeError(
-            f"Must be at most {MAX_DEADLINE_SECONDS:g} seconds"
-        )
+        raise argparse.ArgumentTypeError(f"Must be at most {MAX_DEADLINE_SECONDS:g} seconds")
     return result
 
 
@@ -568,9 +531,7 @@ def parse_task_index(value: str) -> tuple[int, int] | None:
         return None
     match = re.fullmatch(r"([0-9]+)(?::([0-9]+))?", value)
     if match is None:
-        raise argparse.ArgumentTypeError(
-            "Expected 'all', a zero-based index, or START:STOP"
-        )
+        raise argparse.ArgumentTypeError("Expected 'all', a zero-based index, or START:STOP")
     start = int(match[1])
     stop = int(match[2]) if match[2] is not None else start + 1
     if stop <= start:
@@ -581,22 +542,14 @@ def parse_task_index(value: str) -> tuple[int, int] | None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    selection = commands.add_parser(
-        "select", help="Preview filters against the original dataset"
-    )
-    runner = commands.add_parser(
-        "run", help="Run selected original prompts sequentially"
-    )
+    selection = commands.add_parser("select", help="Preview filters against the original dataset")
+    runner = commands.add_parser("run", help="Run selected original prompts sequentially")
     for command in (selection, runner):
         command.add_argument("--input", type=Path, default=DEFAULT_INPUT)
         categories = command.add_mutually_exclusive_group()
-        categories.add_argument(
-            "--category", action="append", help="Category; repeatable"
-        )
+        categories.add_argument("--category", action="append", help="Category; repeatable")
         categories.add_argument("--all-categories", action="store_true")
-        command.add_argument(
-            "--level", choices=("easy", "medium", "hard", "all"), default="easy"
-        )
+        command.add_argument("--level", choices=("easy", "medium", "hard", "all"), default="easy")
         selection_scope = command.add_mutually_exclusive_group()
         selection_scope.add_argument(
             "--index",
@@ -643,11 +596,9 @@ def main() -> None:
     )
     runner.add_argument("--max-steps", type=positive_int, default=100)
     runner.add_argument("--max-steps-per-run", type=positive_int, default=20)
-    runner.add_argument("--max-pages", type=positive_int, default=20)
+    runner.add_argument("--max-pages", type=positive_int, default=25)
     runner.add_argument("--deadline", type=deadline_seconds, default=600)
-    grader = commands.add_parser(
-        "grade", help="Grade saved runs using Lexoid's model provider bridge"
-    )
+    grader = commands.add_parser("grade", help="Grade saved runs using Lexoid's model provider bridge")
     grader.add_argument("--runs", type=Path, required=True)
     grader.add_argument("--output", type=Path, required=True)
     grader.add_argument(

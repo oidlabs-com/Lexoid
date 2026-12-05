@@ -313,7 +313,10 @@ an exact or relevant match was found and requested details remain unresolved.
 Stop when no useful permitted objective remains. When `remaining_budget` shows
 less than a quarter of `total_duration_s` or `total_steps` left, stop expanding
 evidence collection and prefer verified wrap-up actions (such as completing the
-requested output) over new searches.
+requested output) over new searches. `steps_per_run` is the maximum action budget
+for one navigator run, not the remaining total. When `followups_left` is present,
+it shows remaining multi-site investigations per listed source; a missing source
+is not necessarily capped. Respect `capped_sources` regardless of this mapping.
 `navigator_report` is the navigator's account of how the current page was
 reached, such as the search query form used. Use it as context for judging
 result coverage and ordering, never as evidence for claims or hard filters.
@@ -331,19 +334,23 @@ Make the sufficiency and follow-up decisions separately:
     cannot establish sufficiency. Keep incomplete extra candidates from
     disqualifying an otherwise sufficient requested result.
 - Next record or evidence goal: when more evidence could change the result,
-    select the highest-priority unresolved candidate and one concrete missing
-    fact that could resolve it; use that as the single `objective` for
-    `investigate`. Prefer facts that determine whether the candidate qualifies.
-    If the shortfall is the number of records, ask to reveal more matching
-    records. Use `paginate` when another result page is already reachable, and
+    if the requested record count is unmet and several distinct uncaptured
+    candidate links are visible on one source, request a bounded batch in one
+    `investigate` objective. Size the batch for remaining pages, steps, and the
+    per-run step limit, leaving resources for other requested work. Ask the
+    navigator to open each record's detail page in a separate tab so it can be
+    captured; required facts are checked from those captures. Otherwise select the highest-priority
+    unresolved candidate and the missing facts needed to determine whether it
+    qualifies. If more candidates are needed, ask to reveal matching records.
+    Use `paginate` when another result page is already reachable, and
     `investigate` when a browser interaction is needed. Do not repeat an
     attempted objective. Use `stop` only when the requested evidence and coverage
     are sufficient or no permitted action is likely to add relevant evidence.
 If evidence is ambiguous, keep answerability partial or insufficient and state
 the specific unresolved evidence goal instead of guessing. Propose exactly one next action:
 "paginate" to capture another already-reachable result page, "investigate" to
-send the navigator a specific bounded objective (e.g. open one record and
-confirm a named field, or retry the search) when reaching more evidence needs
+send the navigator a specific bounded objective (e.g. open one record or a
+batch of records and confirm their fields, or retry the search) when evidence needs
 browser interaction beyond turning the page, or "stop" when no further action
 is expected to add relevant evidence or coverage is already sufficient. When
 many more matching records are still needed, prefer an "investigate" objective
@@ -405,6 +412,8 @@ class AssessorPriorContext(TypedDict):
     remaining_steps: NotRequired[int]
     total_steps: NotRequired[int]
     remaining_pages: NotRequired[int]
+    steps_per_run: NotRequired[int]
+    followups_left: NotRequired[dict[str, int]]
 
 
 def next_claim_number(prior_claims: list[EvidenceClaim]) -> int:
@@ -911,6 +920,8 @@ async def assess_page(
                 "steps": prior_context.get("remaining_steps"),
                 "total_steps": prior_context.get("total_steps"),
                 "pages": prior_context.get("remaining_pages"),
+                "steps_per_run": prior_context.get("steps_per_run"),
+                "followups_left": prior_context.get("followups_left"),
             }
             if prior_context and "remaining_duration_s" in prior_context
             else None
@@ -1068,8 +1079,11 @@ async def _run_json_agent_with_repair(
         nonlocal current_prompt
         error = retry_state.outcome.exception()
         logger.debug("Browse {} output failed validation: {}", name, error)
+        guidance = ""
+        if isinstance(error, json.JSONDecodeError):
+            guidance = " Return one compact, complete object. Keep all required fields and exact quotes."
         current_prompt = (
-            f"{instructions}\nYour prior output was invalid: {error}. Return corrected JSON only.\n{prompt}"
+            f"{instructions}\nYour prior output was invalid: {error}. Return corrected JSON only.{guidance}\n{prompt}"
         )
 
     results: list[_T] = []
@@ -1092,5 +1106,13 @@ async def _run_json_agent_with_repair(
                 output=total_usage.output + usage.output,
                 total=total_usage.total + usage.total,
             )
-            results.append(parse(raw))
+            try:
+                results.append(parse(raw))
+            except json.JSONDecodeError as error:
+                raise json.JSONDecodeError(
+                    f"Browse {name} (attempt {attempt.retry_state.attempt_number}, "
+                    f"{len(raw)} response chars, {usage.output} reported output tokens): {error.msg}",
+                    error.doc,
+                    error.pos,
+                ) from error
     return results[-1], total_usage

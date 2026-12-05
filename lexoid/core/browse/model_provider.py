@@ -38,7 +38,7 @@ from lexoid.core.utils import get_api_provider_for_model
 ChatClient = BaseChatClient
 
 # Agent Framework's Anthropic default (1,024) truncates assessor and synthesizer JSON.
-_ANTHROPIC_DEFAULT_MAX_TOKENS = 8_192
+_DEFAULT_MAX_TOKENS = 16_384
 
 
 def create_chat_client(model: str) -> ChatClient:
@@ -73,7 +73,7 @@ def default_agent_options(client: Any, role_options: dict[str, Any] | None = Non
     if is_openai:
         options["store"] = False
     elif is_anthropic:
-        options["max_tokens"] = _ANTHROPIC_DEFAULT_MAX_TOKENS
+        options["max_tokens"] = _DEFAULT_MAX_TOKENS
     if role_options:
         options.update(role_options)
     if is_anthropic and "reasoning" in options:
@@ -150,7 +150,7 @@ class LexoidChatClient(BaseChatClient):
             system_prompt="\n\n".join(system_parts),
             user_prompt="\n\n".join(user_parts),
             temperature=0.0,
-            max_tokens=1_024,
+            max_tokens=_DEFAULT_MAX_TOKENS,
         )
         return ChatResponse(
             messages=[Message("assistant", [response.get("response", "")])],

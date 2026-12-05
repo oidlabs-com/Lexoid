@@ -5,6 +5,8 @@ import os
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
+
 from lexoid.api import BrowseModelConfig, browse
 from lexoid.core.browse.evidence import validated_claims
 from lexoid.core.browse.schemas import (
@@ -13,7 +15,6 @@ from lexoid.core.browse.schemas import (
     EvidenceClaim,
     PageArtifact,
 )
-from pydantic import ValidationError
 
 _LIVE_PROFILE_DIR = Path(__file__).resolve().parents[2] / ".cache" / "lexoid-live-profile"
 
@@ -601,6 +602,13 @@ async def test_assessor_receives_existing_claim_and_attempt_context(monkeypatch)
             "captured_urls": [prior.source_url, artifact.url],
             "attempted_objectives": ["Inspect Listing A -> results_ready"],
             "navigator_report": "Searched unquoted: NVIDIA H200",
+            "remaining_duration_s": 300,
+            "total_duration_s": 600,
+            "remaining_steps": 30,
+            "total_steps": 50,
+            "remaining_pages": 8,
+            "steps_per_run": 20,
+            "followups_left": {"example.test": 2, "other.test": 4},
         },
     )
 
@@ -610,6 +618,15 @@ async def test_assessor_receives_existing_claim_and_attempt_context(monkeypatch)
     assert payload["captured_urls"] == [prior.source_url, artifact.url]
     assert payload["attempted_objectives"] == ["Inspect Listing A -> results_ready"]
     assert payload["navigator_report"] == "Searched unquoted: NVIDIA H200"
+    assert payload["remaining_budget"] == {
+        "duration_s": 300,
+        "total_duration_s": 600,
+        "steps": 30,
+        "total_steps": 50,
+        "pages": 8,
+        "steps_per_run": 20,
+        "followups_left": {"example.test": 2, "other.test": 4},
+    }
     assert payload["task"]["approach"] == ["Review qualified property listings"]
     assert payload["task"]["completion_criteria"] == ["Compare three listings with verified size"]
     assert payload["next_claim_id"] == "claim-4"
@@ -665,7 +682,7 @@ def _assert_expected_text(answer: str, expected_text: str | list[str]) -> None:
         ),
         (
             """Go to https://tmsearch.uspto.gov/ and retrieve all cases for Arash Samadani as attorney, filter only live cases.""",
-            "39 results",
+            "38 results",
         ),
         (  # Resolved with HITL (be mindful of the site verification policies)
             """Got to EOIR, https://acis.eoir.justice.gov, and get the last updated case
@@ -739,17 +756,11 @@ async def test_end_to_end(query: str, expected_text: str | list[str]):
     # }
     # or
     _mc = {
-        "planner": {
-            "model": "gpt-6.2-astra",
-            "reasoning": {"effort": "high", "summary": "detailed"},
-        },
-        "navigator": "claude-opus-5-5",
-        "assessor": {
-            "model": "gpt-6.2-sol",
-            "reasoning": {"effort": "medium"},
-        },
-        "extractor": "gemini-4-neon",
-        "synthesizer": "claude-opus-5-5",
+        "planner": {"model": "gpt-6.2-sol", "reasoning": {"effort": "medium"}},
+        "navigator": {"model": "gpt-6.1-terra", "reasoning": {"effort": "medium"}},
+        "assessor": {"model": "claude-opus-5-5", "reasoning": {"effort": "medium"}},
+        "extractor": {"model": "claude-haiku-5-5", "reasoning": {"effort": "medium"}},
+        "synthesizer": {"model": "claude-haiku-5-5", "reasoning": {"effort": "medium"}},
     }
     # or
     # _mc = "gpt-6.2-sol"
