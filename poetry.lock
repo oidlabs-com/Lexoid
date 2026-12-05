@@ -1777,14 +1777,14 @@ tests = ["asttokens (>=2.1.0)", "coverage-enable-subprocess", "coverage[toml]", 
 
 [[package]]
 name = "filelock"
-version = "4.3.2"
+version = "4.3.3"
 description = "A platform independent file lock."
 optional = false
 python-versions = ">=3.11"
 groups = ["main"]
 files = [
-    {file = "filelock-4.3.2-py3-none-any.whl", hash = "sha256:02a8801bc6b2a80921bf3d7895c63084d53bae2a3c86783adce5ae2b89a1825b"},
-    {file = "filelock-4.3.2.tar.gz", hash = "sha256:4f0a21c70447782453c06bb20a9863ee385ead1abaef22049af79289496851b3"},
+    {file = "filelock-4.3.3-py3-none-any.whl", hash = "sha256:a03c1dac54ffe24bd0e8478b37aa19d8f89186a9ccc90e2acac88ad809deb3b3"},
+    {file = "filelock-4.3.3.tar.gz", hash = "sha256:91d2427a74e2a5e78a1c94fc348dc8803b5f3f64dc5d6e6bab10bad29278650f"},
 ]
 
 [[package]]
@@ -4531,14 +4531,14 @@ et-xmlfile = "*"
 
 [[package]]
 name = "opentelemetry-api"
-version = "1.46.0"
+version = "1.45.3"
 description = "OpenTelemetry Python API"
 optional = false
 python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_api-1.46.0-py3-none-any.whl", hash = "sha256:1f9654bd32d1f7ec00966009ac5c40a8d800d961ab67d73fb835fccb3e206e21"},
-    {file = "opentelemetry_api-1.46.0.tar.gz", hash = "sha256:025be7226aaeb4dec00dcfd21d63fd6a71741482a53ebd730e023b5883527f36"},
+    {file = "opentelemetry_api-1.45.3-py3-none-any.whl", hash = "sha256:7b9fcabfdfda5167446caa86641f085915fc1eb7ea9cbd23038c861f6a3c02bf"},
+    {file = "opentelemetry_api-1.45.3.tar.gz", hash = "sha256:3b8b2769fffe5118a310c93639da9c02cbbcfde488866c721b0e7bc0d67a4ab5"},
 ]
 
 [package.dependencies]
@@ -4546,14 +4546,14 @@ typing-extensions = ">=4.5.0"
 
 [[package]]
 name = "opentelemetry-exporter-http-transport"
-version = "0.67b0"
+version = "0.66b3"
 description = "OpenTelemetry Exporters HTTP transport"
 optional = false
 python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_exporter_http_transport-0.67b0-py3-none-any.whl", hash = "sha256:3c079206c6954f31641ed88527374d1886c211dd12a7092de9b92f1984eea948"},
-    {file = "opentelemetry_exporter_http_transport-0.67b0.tar.gz", hash = "sha256:8be25535501b5fda575488606fc40ae68ce62db98efd7a5317987f3f25337aad"},
+    {file = "opentelemetry_exporter_http_transport-0.66b3-py3-none-any.whl", hash = "sha256:6816f65f30d5ea6e3d89ead9d17a5e3f7553cb45af2e820c42d16a19f6ec59ed"},
+    {file = "opentelemetry_exporter_http_transport-0.66b3.tar.gz", hash = "sha256:1db30107f4d09d3bec11b00136f476123b4905ae4a7dc2aa2e20c1c30270c67f"},
 ]
 
 [package.dependencies]
@@ -4566,74 +4566,74 @@ urllib3 = ["urllib3 (>=1.26)"]
 
 [[package]]
 name = "opentelemetry-exporter-otlp-common"
-version = "0.67b0"
+version = "0.66b3"
 description = "OpenTelemetry OTLP HTTP export utilities"
 optional = false
 python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_exporter_otlp_common-0.67b0-py3-none-any.whl", hash = "sha256:eaa01bc9d300a49faaf985ac72a33ee0306fe0476c1ab69ebc1662e8faba88b1"},
-    {file = "opentelemetry_exporter_otlp_common-0.67b0.tar.gz", hash = "sha256:bb7b4c3aa953c8567a2ef1f67320e3050523f583d52c30a6dfdb7b8e14da813f"},
+    {file = "opentelemetry_exporter_otlp_common-0.66b3-py3-none-any.whl", hash = "sha256:3e0e1880e48b709352b0f902034d8c557ffb3258540f2337fb00e37281fbcac0"},
+    {file = "opentelemetry_exporter_otlp_common-0.66b3.tar.gz", hash = "sha256:c63d3f4a7721c7df7753437ff85d8ea17d30e3b3274e15292dee99caa70531b1"},
 ]
 
 [package.dependencies]
-opentelemetry-sdk = ">=1.46.0,<1.47.0"
+opentelemetry-sdk = ">=1.45.3,<1.46.0"
 
 [package.extras]
-http = ["opentelemetry-exporter-http-transport (==0.67b0)"]
+http = ["opentelemetry-exporter-http-transport (==0.66b3)"]
 
 [[package]]
 name = "opentelemetry-exporter-otlp-proto-common"
-version = "1.46.0"
+version = "1.45.3"
 description = "OpenTelemetry Protobuf encoding"
 optional = false
 python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_exporter_otlp_proto_common-1.46.0-py3-none-any.whl", hash = "sha256:56976385d34ef41f606f6421e877ece96b9dc1199adee72b7998079637970a93"},
-    {file = "opentelemetry_exporter_otlp_proto_common-1.46.0.tar.gz", hash = "sha256:5cba084a500e466a6483b15a2d9b7189f0dc089f78a931195fd01d9a767860e4"},
+    {file = "opentelemetry_exporter_otlp_proto_common-1.45.3-py3-none-any.whl", hash = "sha256:6e063da136fe9a1df233eebcb528146c09c887d7e3a17df3c60c68d7d3dca3d3"},
+    {file = "opentelemetry_exporter_otlp_proto_common-1.45.3.tar.gz", hash = "sha256:5ddb45dd134ed63078f04f687de87959d20f8933248530f607b5e2d6fc6530c7"},
 ]
 
 [package.dependencies]
-opentelemetry-proto = "1.46.0"
+opentelemetry-proto = "1.45.3"
 
 [[package]]
 name = "opentelemetry-exporter-otlp-proto-http"
-version = "1.46.0"
+version = "1.45.3"
 description = "OpenTelemetry Collector Protobuf over HTTP Exporter"
 optional = false
 python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_exporter_otlp_proto_http-1.46.0-py3-none-any.whl", hash = "sha256:9b015f0aa3d6ef6980674c75bf0b09ce46c8cc23307bea18819245dbe35af0d8"},
-    {file = "opentelemetry_exporter_otlp_proto_http-1.46.0.tar.gz", hash = "sha256:96136b81450138482b94873434faf5fb78ace6c834f983e36a84d06f29895cb6"},
+    {file = "opentelemetry_exporter_otlp_proto_http-1.45.3-py3-none-any.whl", hash = "sha256:47ab5cfa0957f9fb606c02700d32fb7d76c93a95ed2a4ed3acacb477ff5743d6"},
+    {file = "opentelemetry_exporter_otlp_proto_http-1.45.3.tar.gz", hash = "sha256:d1d2a4eacd8c68de8c884ec90c6980e69c8dd206b9bf0c82356adee47e26f936"},
 ]
 
 [package.dependencies]
 googleapis-common-protos = ">=1.52,<2.0"
 opentelemetry-api = ">=1.15,<2.0"
-opentelemetry-exporter-http-transport = {version = "0.67b0", extras = ["requests"]}
-opentelemetry-exporter-otlp-common = "0.67b0"
-opentelemetry-exporter-otlp-proto-common = "1.46.0"
-opentelemetry-proto = "1.46.0"
-opentelemetry-sdk = ">=1.46.0,<1.47.0"
+opentelemetry-exporter-http-transport = {version = "0.66b3", extras = ["requests"]}
+opentelemetry-exporter-otlp-common = "0.66b3"
+opentelemetry-exporter-otlp-proto-common = "1.45.3"
+opentelemetry-proto = "1.45.3"
+opentelemetry-sdk = ">=1.45.3,<1.46.0"
 requests = ">=2.7,<3.0"
 typing-extensions = ">=4.5.0"
 
 [package.extras]
 gcp-auth = ["opentelemetry-exporter-credential-provider-gcp (>=0.59b0)"]
-requests = ["opentelemetry-exporter-http-transport[requests] (==0.67b0)", "requests (>=2.7,<3.0)"]
+requests = ["opentelemetry-exporter-http-transport[requests] (==0.66b3)", "requests (>=2.7,<3.0)"]
 
 [[package]]
 name = "opentelemetry-proto"
-version = "1.46.0"
+version = "1.45.3"
 description = "OpenTelemetry Python Proto"
 optional = false
 python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_proto-1.46.0-py3-none-any.whl", hash = "sha256:c081babc690e2528c6fdb32379776854eafa7802ef01669bae9ae64ee9a0cb81"},
-    {file = "opentelemetry_proto-1.46.0.tar.gz", hash = "sha256:b35d425139529506e0c84ac8d82353c84f8ef9f16dc31efe81cacd00cee76c34"},
+    {file = "opentelemetry_proto-1.45.3-py3-none-any.whl", hash = "sha256:2d73eba02afff4d353d07b6c185762cdbf7af8376dd9a6674296e32a9992e6d2"},
+    {file = "opentelemetry_proto-1.45.3.tar.gz", hash = "sha256:5dcb9235a521ad06cdcf0931aa4c2bd51e620967925b567311a92180b79c9b49"},
 ]
 
 [package.dependencies]
@@ -4641,38 +4641,38 @@ protobuf = ">=5.0,<8.0"
 
 [[package]]
 name = "opentelemetry-sdk"
-version = "1.46.0"
+version = "1.45.3"
 description = "OpenTelemetry Python SDK"
 optional = false
 python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_sdk-1.46.0-py3-none-any.whl", hash = "sha256:55fad427f8606371a4fb056d0432a50116c408e4e3d3216457c6c1ee6dfe7e74"},
-    {file = "opentelemetry_sdk-1.46.0.tar.gz", hash = "sha256:7c397d06c48396540f99c96c31373d3a15321bf5ef3ca5c19048809611d0512d"},
+    {file = "opentelemetry_sdk-1.45.3-py3-none-any.whl", hash = "sha256:0d6b4bbcdbc9ef2c1bda5dfcbdd7a57e9a7d2ed36318e31ac7df48bfb46f235d"},
+    {file = "opentelemetry_sdk-1.45.3.tar.gz", hash = "sha256:59c446f0e5468b6b009abc6b256514a19fab8f1e57c876b21f7576392979c37e"},
 ]
 
 [package.dependencies]
-opentelemetry-api = "1.46.0"
-opentelemetry-semantic-conventions = "0.67b0"
+opentelemetry-api = "1.45.3"
+opentelemetry-semantic-conventions = "0.66b3"
 typing-extensions = ">=4.5.0"
 
 [package.extras]
-file-configuration = ["opentelemetry-configuration (==0.67b0)"]
+file-configuration = ["opentelemetry-configuration (==0.66b3)"]
 
 [[package]]
 name = "opentelemetry-semantic-conventions"
-version = "0.67b0"
+version = "0.66b3"
 description = "OpenTelemetry Semantic Conventions"
 optional = false
 python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "opentelemetry_semantic_conventions-0.67b0-py3-none-any.whl", hash = "sha256:cb9706d04687c3db3e86e7eff596a23a11ef7b1f2b9e0f2b6708d8f208021839"},
-    {file = "opentelemetry_semantic_conventions-0.67b0.tar.gz", hash = "sha256:d625919d1fec09e56f1d44a5451634114a28ed07aa343db4751b2600a9d6320f"},
+    {file = "opentelemetry_semantic_conventions-0.66b3-py3-none-any.whl", hash = "sha256:49efda5c92de23ea4e4b52307ec920eebbcab5b77a1b036321371f5a6f75f005"},
+    {file = "opentelemetry_semantic_conventions-0.66b3.tar.gz", hash = "sha256:4577d01d9310ac84eba75eee1a5d8ed8ba98c5381606b5eed8d463a095971fb1"},
 ]
 
 [package.dependencies]
-opentelemetry-api = "1.46.0"
+opentelemetry-api = "1.45.3"
 typing-extensions = ">=4.5.0"
 
 [[package]]
@@ -8839,9 +8839,9 @@ multidict = ">=4.0"
 propcache = ">=0.2.1"
 
 [extras]
-browse = ["agent-framework-anthropic", "agent-framework-core", "agent-framework-gemini", "agent-framework-openai", "patchright"]
+browse = ["agent-framework-anthropic", "agent-framework-core", "agent-framework-gemini", "agent-framework-openai", "opentelemetry-api", "patchright"]
 
 [metadata]
 lock-version = "2.1"
 python-versions = "^3.11"
-content-hash = "2b6c7e642ec61fd87a5750530319560536a1b918d1ed108c387ea0d753efac35"
+content-hash = "322e3874394489c840a2be128a954e0668c65165f356e4a576b7d67c27854270"

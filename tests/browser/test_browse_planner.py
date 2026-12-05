@@ -4,11 +4,12 @@ import json
 from datetime import datetime, timezone
 
 import pytest
+
 from lexoid.core.browse import agents
 from lexoid.core.browse.agents import validate_planned_task as _validate_planned_task
 from lexoid.core.browse.model_provider import LexoidChatClient, create_chat_client
 from lexoid.core.browse.policy import fallback_search_domains
-from lexoid.core.browse.schemas import BrowseLimits
+from lexoid.core.browse.schemas import BrowseLimits, BrowseModelConfig
 
 QUERY = "Go to https://tmsearch.uspto.gov/ and search records related to Arash Samadani"
 
@@ -568,24 +569,33 @@ def test_other_providers_use_lexoid_client(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("client_attr", "expected"),
+    ("model", "client_attr", "expected"),
     [
-        ("OpenAIChatClient", {"store": False, "reasoning": {"effort": "low"}}),
-        ("AnthropicClient", {"max_tokens": 8_192, "reasoning": {"effort": "low"}}),
-        ("GeminiChatClient", {"reasoning": {"effort": "low"}}),
+        ("gpt-6.2-sol", "OpenAIChatClient", {"store": False, "reasoning": {"effort": "low"}}),
+        (
+            "claude-sonnet-5-5",
+            "AnthropicClient",
+            {"max_tokens": 8_192, "output_config": {"effort": "low"}},
+        ),
+        ("gemini-3.8-flash", "GeminiChatClient", {"thinking_config": {"thinking_level": "low"}}),
     ],
 )
-def test_default_agent_options_are_provider_specific(monkeypatch, client_attr, expected):
+def test_default_agent_options_are_provider_specific(monkeypatch, model, client_attr, expected):
     from lexoid.core.browse import model_provider
 
     class NativeClient:
-        pass
+        def __init__(self, *, model):
+            self.model = model
 
     for attr in ("OpenAIChatClient", "AnthropicClient", "GeminiChatClient"):
         monkeypatch.setattr(model_provider, attr, type(attr, (), {}))
     monkeypatch.setattr(model_provider, client_attr, NativeClient)
 
-    options = model_provider.default_agent_options(NativeClient(), {"reasoning": {"effort": "low"}})
+    cfg = BrowseModelConfig.from_value({"default": {"model": model, "reasoning": {"effort": "low"}}})
+    role_model = cfg.for_role("navigator")
+    assert role_model is not None
+    client = create_chat_client(role_model)
+    options = model_provider.default_agent_options(client, cfg.options_for_role("navigator"))
 
     assert options == expected
 
@@ -598,15 +608,23 @@ def test_role_options_override_provider_defaults(monkeypatch):
 
     monkeypatch.setattr(model_provider, "AnthropicClient", NativeAnthropicClient)
 
-    options = model_provider.default_agent_options(NativeAnthropicClient(), {"max_tokens": 2_048})
+    options = model_provider.default_agent_options(
+        NativeAnthropicClient(),
+        {
+            "max_tokens": 2_048,
+            "reasoning": {"effort": "low"},
+            "output_config": {"effort": "high"},
+        },
+    )
 
-    assert options == {"max_tokens": 2_048}
+    assert options == {"max_tokens": 2_048, "output_config": {"effort": "high"}}
 
 
 @pytest.mark.asyncio
 async def test_plan_task_emits_info_audit_log():
-    from lexoid.core.browse.agents import plan_task
     from loguru import logger
+
+    from lexoid.core.browse.agents import plan_task
 
     messages = []
     sink_id = logger.add(lambda msg: messages.append(msg), level="INFO")
@@ -624,8 +642,9 @@ async def test_plan_task_emits_info_audit_log():
 
 @pytest.mark.asyncio
 async def test_plan_task_truncates_long_subject_in_log():
-    from lexoid.core.browse.agents import plan_task
     from loguru import logger
+
+    from lexoid.core.browse.agents import plan_task
 
     long_query = "Go to https://tmsearch.uspto.gov/ " + ("longtext " * 35)
     messages = []

@@ -67,12 +67,29 @@ def create_chat_client(model: str) -> ChatClient:
 def default_agent_options(client: Any, role_options: dict[str, Any] | None = None) -> dict[str, Any]:
     """Return provider-appropriate agent options, with role options taking precedence."""
     options: dict[str, Any] = {}
-    if OpenAIChatClient is not None and isinstance(client, OpenAIChatClient):
+    is_openai = OpenAIChatClient is not None and isinstance(client, OpenAIChatClient)
+    is_anthropic = AnthropicClient is not None and isinstance(client, AnthropicClient)
+    is_gemini = GeminiChatClient is not None and isinstance(client, GeminiChatClient)
+    if is_openai:
         options["store"] = False
-    elif AnthropicClient is not None and isinstance(client, AnthropicClient):
+    elif is_anthropic:
         options["max_tokens"] = _ANTHROPIC_DEFAULT_MAX_TOKENS
     if role_options:
         options.update(role_options)
+    if is_anthropic and "reasoning" in options:
+        reasoning = options.pop("reasoning")
+        effort = reasoning.get("effort") if isinstance(reasoning, dict) else None
+        if effort:
+            output_config = dict(options.get("output_config") or {})
+            output_config.setdefault("effort", effort)
+            options["output_config"] = output_config
+    elif is_gemini and "reasoning" in options:
+        reasoning = options.pop("reasoning")
+        effort = reasoning.get("effort") if isinstance(reasoning, dict) else None
+        if effort:
+            thinking_config = dict(options.get("thinking_config") or {})
+            thinking_config.setdefault("thinking_level", effort)
+            options["thinking_config"] = thinking_config
     return options
 
 

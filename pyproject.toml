@@ -48,6 +48,7 @@ agent-framework-core = {version = ">=1.24.0,<2", optional = true}
 agent-framework-openai = {version = "^1.14.1", optional = true}
 agent-framework-anthropic = {version = ">=1.0.0b261112,<2", optional = true, allow-prereleases = true}
 agent-framework-gemini = {version = ">=1.0.0b261112,<2", optional = true, allow-prereleases = true}
+opentelemetry-api = {version = ">=1.39.0,<1.46", optional = true}
 tenacity = "^9.1.4"
 
 [tool.poetry.extras]
@@ -56,6 +57,7 @@ browse = [
     "agent-framework-openai",
     "agent-framework-anthropic",
     "agent-framework-gemini",
+    "opentelemetry-api",
     "patchright",
 ]
 
