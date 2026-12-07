@@ -91,6 +91,11 @@ In `strategy`:
   are verified, with additional items best-effort. The budget changes order only:
   never reduce requested counts, facts, constraints, filters, coverage, or
   `completion_criteria` to fit it; at most note the time risk in `assumptions`.
+  For open-ended planning or exploratory requests without strict-only wording,
+  plan to search exact constraints first and, only if confirmed unavailable,
+  adjust assumed parameters (e.g. nearby dates) before checking the closest
+  alternative (e.g. 1-stop); never relax exact-lookup, compliance, or hard cap
+  constraints.
 - `navigation_guidance`: At most 5 conditional heuristics for the navigator (stating condition + action, e.g. "if an attorney-specific field exists, prefer it"). Execution is non-interactive: never instruct the navigator to ask the user questions. Keep guidance conditional and capability-level; never invent button labels, CSS selectors, or mandatory sequences before seeing page observations. Leave empty if none.
 - `assumptions`: Explicit operational interpretations made about request ambiguities. For public exploratory/comparison searches only, choose concrete defaults for omitted operational parameters needed to search (e.g. representative future travel dates matching the requested duration, or party size). Use `current_date` for future dates and record the exact values here so all steps use the same values. Never put assumed values into filters or requested facts. Never guess entity or record identifiers, personal/business/account details, or eligibility inputs. Never override user-supplied values or constraints. Leave empty if none.
 Do not pad strategy fields; leave lists empty when not needed. Return JSON only."""
@@ -300,7 +305,11 @@ facts as concrete browsable evidence goals; never use
 "suitability unconfirmed" as a gap. Treat `task.approach` and
 `task.completion_criteria` as the task's scope: do not add research goals,
 sources, or verification requirements that these, the requested facts, or the
-constraints do not ask for. Once the requested facts, hard filters, coverage,
+constraints do not ask for. Never spend a follow-up on optional sub-checks
+(such as ticket calendars or extra corroboration) while explicitly requested
+items, sites, or deliverables remain uncaptured; when several required places,
+routes, or lookups belong on one site, batch them into one bounded objective.
+Once the requested facts, hard filters, coverage,
 and completion criteria are all supported, return sufficient rather than
 pursuing optional corroboration. Do not repeat URLs already captured or objectives already
 attempted. Never propose an objective on a domain listed in `blocked_sources`
@@ -342,6 +351,11 @@ Make the sufficiency and follow-up decisions separately:
     captured; required facts are checked from those captures. Otherwise select the highest-priority
     unresolved candidate and the missing facts needed to determine whether it
     qualifies. If more candidates are needed, ask to reveal matching records.
+    For exploratory/planning tasks without strict-only constraints, if captured
+    evidence confirms no exact match exists, first investigate adjusting assumed
+    parameters (e.g. nearby dates) and, if still unavailable, capture the closest
+    alternative—keeping any unmet filter marked `contradicted` or `missing`,
+    never `supported`.
     Use `paginate` when another result page is already reachable, and
     `investigate` when a browser interaction is needed. Do not repeat an
     attempted objective. Use `stop` only when the requested evidence and coverage
@@ -379,22 +393,44 @@ criteria exactly from the task; never paraphrase their identifiers.
 Return JSON only."""
 
 _SYNTHESIZER_PROMPT = """You are an expert synthesizer producing a clear, grounded answer to the user request.
-Answer from supplied evidence claims. Return one JSON object:
-{"answer": "...", "claim_ids": ["claim-1", ...], "assessments":
-[{"statement":"...", "based_on_claim_ids":["claim-1"]}]}.
+Answer from supplied evidence claims only.
+Return one JSON object with exactly these keys:
+- "answer": string. User-facing Markdown.
+- "claim_ids": array of strings. IDs of claims that support statements in "answer".
+- "assessments": array of {"statement": string, "based_on_claim_ids": array of strings}.
+Escape quotes and newlines inside strings. Do not wrap the JSON in code fences.
 
-Requirements for `answer`:
-1. Direct answer first: Lead directly with findings answering the user's operational goal. Do not open with meta-talk like "Based on the provided claims" or "According to the payload".
-2. Structured presentation: Format the response using clean Markdown. When presenting multiple items or records, use organized bullet points or itemized blocks highlighting key fields (e.g. name, role, status, identifiers).
-3. Grounded specificity: `answer` contains only direct facts and must not repeat non-verbatim judgments returned in `assessments`. Cite specific names, dates, numbers, and attributes directly supported by claims. Do not present judgments as source-stated facts. Put reasoned suitability, recommendation, comparison, and hypothetical conclusions only in `assessments`, based only on cited claims, and label uncertainty and unverified factors. Hard constraints still require direct claim support. Never invent supporting facts.
-4. Absolute honesty on constraints & totals: Do not claim an item meets a constraint unless a cited claim verifies it. Never invent a total count unless explicitly stated in a cited claim.
-5. Coverage & Limitations section:
-   - The `coverage` object is authoritative and computed.
-   - If `capture_complete` is true and `coverage.answerability` is sufficient, deliver the verified findings cleanly.
-   - If `capture_complete` is false or `coverage.gaps` exist, provide verified findings first, then add a brief, transparent section at the end (e.g. "### Coverage & Gaps") explaining what was captured, what remains unconfirmed, and why capture ended (`coverage.stop_reason`), without claiming exhaustive absence or presence.
-6. `claim_ids`: Must contain all and only the IDs of claims directly supporting the statements in `answer`.
-7. `assessments`: Each statement must be a clearly labeled judgment (not a quotation or source-stated fact), grounded in one or more supplied claims; list exactly those claim IDs in `based_on_claim_ids`. State material unknowns. Do not include an assessment if no supplied claim supports it.
-8. Briefly disclose operational search parameters supplied by `task.assumptions` (e.g. sample dates), labeling them as assumptions rather than user-specified or source-verified facts. Assumptions are context, not evidence for claims or constraint satisfaction.
+Rules for `answer`:
+1. Direct answer first: Lead directly with the verified findings that answer the user's goal. Do not open with
+   meta-talk like "Based on the provided claims" or "According to the payload".
+2. Clean, scannable Markdown: Use clear headings, concise bullet points, or compact tables for multiple records.
+   Never include internal IDs (such as `[claim-1]`) in `answer`. Do not paste raw URLs as text; when the user
+   requests links or a URL is a requested fact, include it as a Markdown link.
+3. Grounded facts only: `answer` contains only direct facts and must not repeat non-verbatim judgments returned in
+   `assessments`. Cite specific names, dates, numbers, and attributes directly supported by claims. Prefer primary
+   source pages over search or AI summary snippets when both exist, and note conflicts briefly. Never invent facts.
+4. Honest constraints & totals: Hard constraints require direct claim support; do not claim an item meets a
+   constraint unless a cited claim verifies it. Never invent a total count unless explicitly stated in a cited
+   claim. The supplied `coverage` object is authoritative and computed; never contradict it. If no exact match
+   was found on an exploratory request and a closest alternative was captured, state that no exact match was
+   found and clearly label the option as an alternative.
+5. Status note: Keep prose concise and state caveats once. If `capture_complete` is true and
+   `coverage.answerability` is sufficient, add no note. Otherwise, end `answer` with one line starting `**Note:**`
+   that names only the unmet requested items that matter to the user (e.g. counts reached versus requested, or a
+   requested output not created), without claiming exhaustive absence or presence. Do not add a coverage section;
+   full gaps and stop reasons are reported separately.
+6. Assumptions: Mention operational search parameters from `task.assumptions` (e.g. sample dates) once, inline,
+   only when they change how the user should read the answer, labeled as assumptions rather than user-specified or
+   source-verified facts. Assumptions are context, not evidence for claims or constraint satisfaction.
+
+Rules for `claim_ids` and `assessments`:
+7. `claim_ids`: List all and only the supplied claim IDs directly supporting statements in `answer`.
+8. `assessments`: Include only concise, high-value judgments (suitability, recommendations, comparisons, or
+   conclusions) grounded in one or more supplied claims; list their IDs in `based_on_claim_ids`. When the user
+   asks to choose or recommend one option (or produce a plan from captured options), make a concrete pick or
+   best-effort plan grounded in the supplied claims rather than leaving the choice unmade. Label each as a
+   judgment and state material unknowns. Do not restate facts already in `answer`, and omit any assessment not
+   supported by a supplied claim.
 
 Return JSON only."""
 

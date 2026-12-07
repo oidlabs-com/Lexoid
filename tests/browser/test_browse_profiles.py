@@ -1024,7 +1024,7 @@ async def test_action_hands_blocking_verification_to_person_or_blocks(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("headless", [True, False])
-async def test_uncompleted_verification_is_reported_as_its_own_stop_reason(monkeypatch, headless):
+async def test_uncompleted_verification_uses_verification_required_stop(monkeypatch, headless):
     from lexoid.core.browse import orchestrator
 
     class _Session(_FinalTabsMixin):
@@ -1588,7 +1588,56 @@ async def test_orchestrator_keeps_only_valid_synthesis_assessments(monkeypatch):
     assert [item.statement for item in task_result.assessments] == ["Likely relevant based on the listing fact."]
     assert "Unsupported speculation." not in result.answer
     assert any("Dropped unsupported assessment" in item for item in result.warnings)
-    assert '"Verified listing fact" - https://example.test/' in result.answer
+    assert "[example.test](https://example.test/)" in result.answer
+    assert '"Verified listing fact" -' not in result.answer
+
+
+def test_render_assessments_deduplicates_sources_and_precedes_coverage():
+    from lexoid.core.browse import orchestrator
+    from lexoid.core.browse.schemas import EvidenceClaim, SynthesisAssessment
+
+    flights_url = "https://www.google.com/travel/flights/search?tfs=longparam"
+    claims = [
+        EvidenceClaim(
+            claim_id="claim-1",
+            text="Outbound nonstop flight.",
+            quote="6:10 PM",
+            artifact_id="artifact-1",
+            source_url=flights_url,
+        ),
+        EvidenceClaim(
+            claim_id="claim-2",
+            text="Return nonstop flight.",
+            quote="10:30 AM",
+            artifact_id="artifact-1",
+            source_url=flights_url,
+        ),
+    ]
+    assessments = [
+        SynthesisAssessment(
+            statement="Mar 16 to 23 is the only verified nonstop itinerary.",
+            based_on_claim_ids=["claim-1", "claim-2"],
+        )
+    ]
+
+    rendered = orchestrator._render_assessments(
+        "## Flights\n\nTAP nonstop.\n\n## Coverage & Gaps\n\n- Budget reached.",
+        assessments,
+        claims,
+    )
+
+    assert rendered.count(f"[google.com/travel/flights]({flights_url})") == 1
+    assert rendered.index("### Assessment") < rendered.index("## Coverage & Gaps")
+
+    with_note = orchestrator._render_assessments(
+        "## Flights\n\n**Note:** Prices include taxes.\n\nTAP nonstop.\n\n"
+        "**Note:** Only one nonstop date pair was checked.",
+        assessments,
+        claims,
+    )
+    assert with_note.index("TAP nonstop.") < with_note.index("### Assessment")
+    assert with_note.index("### Assessment") < with_note.index("**Note:** Only one nonstop")
+    assert with_note.rstrip().endswith("Only one nonstop date pair was checked.")
 
 
 @pytest.mark.asyncio
@@ -2560,7 +2609,7 @@ async def test_duration_budget_stops_collection_and_keeps_evidence(monkeypatch):
         ("listing_capped", ["tab-detail"]),
     ],
 )
-async def test_round_is_assessed_once_and_paginates_named_results_tab(monkeypatch, scenario, expected_advanced):
+async def test_round_assesses_once_and_paginates_named_tab(monkeypatch, scenario, expected_advanced):
     from lexoid.core.browse import orchestrator
     from lexoid.core.browse.schemas import (
         EvidenceAssessment,
@@ -2676,7 +2725,7 @@ async def test_round_is_assessed_once_and_paginates_named_results_tab(monkeypatc
     "revisit_outcome",
     ["not_needed", "restored", "redirected", "playwright", "patchright"],
 )
-async def test_orchestrator_captures_and_paginates_on_switched_active_tab(monkeypatch, revisit_outcome):
+async def test_orchestrator_paginates_after_switching_active_tab(monkeypatch, revisit_outcome):
     from lexoid.core.browse import orchestrator
     from lexoid.core.browse.schemas import (
         BrowseUsage,

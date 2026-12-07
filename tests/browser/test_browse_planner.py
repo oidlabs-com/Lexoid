@@ -28,7 +28,7 @@ def validate_planned_task(query, payload, limits):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("invented_filter", [False, True])
-async def test_planner_receives_current_date_and_preserves_search_assumptions(monkeypatch, invented_filter):
+async def test_planner_preserves_current_date_and_search_assumptions(monkeypatch, invented_filter):
     class FrozenDatetime(datetime):
         @classmethod
         def now(cls, tz=None):

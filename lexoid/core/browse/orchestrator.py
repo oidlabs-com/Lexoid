@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import os
+import re
 import time
 from collections.abc import Callable
 from typing import Any
@@ -353,6 +354,18 @@ def _validate_assessment(
     ), validation_warnings
 
 
+def _source_label(url: str) -> str:
+    """Return a concise readable host/path label for a citation link."""
+    parsed = urlparse(url)
+    host = (parsed.hostname or url).removeprefix("www.")
+    parts = [segment for segment in parsed.path.split("/") if segment]
+    if parts:
+        candidate = f"{host}/{'/'.join(parts[:2])}"
+        if len(candidate) <= 40:
+            return candidate
+    return host
+
+
 def _render_assessments(
     answer: str,
     assessments: list[SynthesisAssessment],
@@ -363,16 +376,26 @@ def _render_assessments(
     section = ["### Assessment"]
     claims_by_id = {claim.claim_id: claim for claim in claims}
     for item in assessments:
-        citations = [
-            f'"{claims_by_id[claim_id].quote}" - {claims_by_id[claim_id].source_url}'
-            for claim_id in item.based_on_claim_ids
-            if claim_id in claims_by_id
-        ]
-        section.append(f"- {item.statement} ({'; '.join(citations)})")
+        urls = list(
+            dict.fromkeys(
+                claims_by_id[claim_id].source_url
+                for claim_id in item.based_on_claim_ids
+                if claim_id in claims_by_id and claims_by_id[claim_id].source_url
+            )
+        )
+        if urls:
+            links = ", ".join(f"[{_source_label(url)}]({url.replace('(', '%28').replace(')', '%29')})" for url in urls)
+            section.append(f"- {item.statement} ({links})")
+        else:
+            section.append(f"- {item.statement}")
     section_text = "\n".join(section)
-    if "### Coverage & Gaps" in answer:
-        body, coverage = answer.split("### Coverage & Gaps", maxsplit=1)
-        return f"{body.rstrip()}\n\n{section_text}\n\n### Coverage & Gaps{coverage}"
+    # Keep assessments ahead of the trailing status note (or a legacy coverage section).
+    matches = list(re.finditer(r"(?m)^(?:#{2,3}\s+Coverage\s*&\s*Gaps\b|\*\*Note:\*\*)", answer))
+    if matches:
+        match = matches[-1]
+        body = answer[: match.start()].rstrip()
+        coverage = answer[match.start() :]
+        return f"{body}\n\n{section_text}\n\n{coverage}"
     return f"{answer.rstrip()}\n\n{section_text}".strip()
 
 
@@ -966,11 +989,17 @@ async def run_task(
                                     "investigation objective; continuing with "
                                     "evidence captured so far."
                                 )
-                            if investigation_budget_exhausted:
+                            if investigation_budget_exhausted and toolset.remaining_task_actions == 0:
                                 warnings.append(
                                     "Investigation used its navigator action budget; trying deterministic pagination."
                                 )
                             else:
+                                if investigation_budget_exhausted:
+                                    warnings.append(
+                                        "Investigation used its per-run action budget; "
+                                        "continuing with captured evidence."
+                                    )
+                                    replan_pending = True
                                 await session.settle(toolset.tab_id)
                                 continue
                         if assessment is not None and assessment.next_action == "paginate" and assessment.paginate_url:
