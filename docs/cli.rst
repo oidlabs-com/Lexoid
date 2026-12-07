@@ -148,6 +148,34 @@ Options:
 * ``--model-config``: Path to a JSON file with per-role models, reasoning, and options (see example above). Unknown keys are rejected. Cannot be combined with ``--model``.
 * ``--cdp-url``: Attach to an existing browser over Chrome DevTools Protocol.
 * ``--user-data-dir``: Dedicated persistent browser profile directory.
+
+Use ``--cdp-url`` for tasks that need an already-open visible browser, an
+existing signed-in session, or visible human verification. Use ``--headed``
+without CDP for an isolated visible run, or omit ``--headed`` for the default
+headless run. For these local launches, pass ``--user-data-dir`` to
+``lexoid browse`` to preserve cookies and sessions across runs.
+
+For CDP, pass ``--user-data-dir`` to **Chrome or Chromium** when you start it.
+Then pass ``--cdp-url`` in a second terminal. `browse` uses the
+running browser's profile and cannot change it when attaching. Keep the
+debugging endpoint on loopback (``127.0.0.1``):
+
+.. code-block:: bash
+
+    # macOS
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+      --remote-debugging-port=9222 \
+      --user-data-dir=/tmp/lexoid-cdp-profile \
+      --no-first-run --no-default-browser-check
+
+    # Linux (Chrome or a Chromium binary: google-chrome, chromium, or chromium-browser)
+    google-chrome \
+      --remote-debugging-port=9222 \
+      --user-data-dir=/tmp/lexoid-cdp-profile \
+      --no-first-run --no-default-browser-check
+
+    lexoid browse "Go to https://example.com/ and summarize the page" \
+      --cdp-url http://127.0.0.1:9222
 * ``--channel``: Browser distribution channel (e.g. ``chrome``, ``chromium``).
 * ``--headless / --headed``: Run headless (default) or visible browser.
 * ``--mute-audio / --no-mute-audio``: Mute audio in locally launched browsers (default: muted).

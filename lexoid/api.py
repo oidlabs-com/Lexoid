@@ -104,9 +104,9 @@ async def browse(
     Pass a single model string to use that model for all roles, or a mapping/BrowseModelConfig
       to override individual roles. Lexoid retains browser lifecycle, policy,
       provenance, pagination, and tab ownership.
-    Pass ``user_data_dir`` (or set ``LEXOID_GHOST_PROFILE_DIR``) to use a
+    Pass ``user_data_dir`` (or set ``BROWSE_GHOST_PROFILE_DIR``) to use a
       dedicated persistent browser profile, and ``channel`` (or
-      ``LEXOID_GHOST_CHANNEL``) to select a specific browser distribution such
+    ``BROWSE_GHOST_CHANNEL``) to select a specific browser distribution such
       as ``"chrome"`` (auto-preferred with Chromium fallback when unset).
     Locally launched Chromium browsers require an environment that supports
       Chromium sandboxing; CDP-attached browsers retain their own settings.
@@ -370,8 +370,7 @@ def parse(
     max_processes: int = 4,
     **kwargs,
 ) -> Dict:
-    """
-    Parses a document or URL, optionally splitting it into chunks and using multiprocessing.
+    """Parses a document or URL, optionally splitting it into chunks and using multiprocessing.
 
     Args:
         path (str): The file path or URL.
@@ -389,9 +388,9 @@ def parse(
                 "nav_instruction": "open the pricing tab", "nav_model": "gpt-4o"}``.
                 To attach to an already-running real browser (e.g. Chrome started
                 with ``--remote-debugging-port``) over CDP — reusing its profile,
-                cookies and logged-in sessions — set ``LEXOID_CDP_URL`` to its
+                cookies and logged-in sessions — set ``BROWSE_CDP_URL`` to its
                 remote-debugging endpoint, or pass ``{"cdp_url": "http://localhost:9222"}``.
-                A persistent profile is used when ``LEXOID_GHOST_PROFILE_DIR`` /
+                A persistent profile is used when ``BROWSE_GHOST_PROFILE_DIR`` /
                 ``{"user_data_dir": ...}`` is set. Requires the optional
                 ``patchright`` package for the strongest anti-bot stealth; falls
                 back gracefully otherwise. Locally launched Chromium browsers

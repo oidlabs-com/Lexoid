@@ -149,13 +149,40 @@ print(page_pdf["pdf_path"])
 
 Use `browse()` when the task requires goal-driven interaction with a website, including searching, applying filters, and completing multi-step non-binding quote, estimate, eligibility, or lookup forms with values supplied in the request. It returns an evidence-backed answer; it does not convert the source URL to PDF (\*\*for conversion needs use `parse()`):
 
+### Existing Chrome or Chromium via CDP
+
+Use CDP when a task should run inside an already-open browser, reuse that
+browser's signed-in session, or allow a person to complete verification in a
+visible tab.
+Use the normal browser launch by default for isolated, repeatable
+tasks. A dedicated profile is recommended for both persistence and CDP.
+
+Launch Chrome or Chromium with remote debugging in a dedicated profile, then attach `browse` with `--cdp-url` or `cdp_url=`:
+
+```bash
+# macOS
+"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+  --remote-debugging-port=9222 \
+  --user-data-dir=/tmp/lexoid-cdp-profile \
+  --no-first-run --no-default-browser-check
+
+# Linux (Chrome; use `chromium` or `chromium-browser` when installed instead)
+google-chrome \
+  --remote-debugging-port=9222 \
+  --user-data-dir=/tmp/lexoid-cdp-profile \
+  --no-first-run --no-default-browser-check
+```
+
+Keep Chrome on port `9222`, then attach with `lexoid browse "..." --cdp-url http://127.0.0.1:9222` or `browse(..., cdp_url="http://127.0.0.1:9222")`. Use a different port if another Chrome instance already uses `9222`. Modern Chrome/Chromium requires a dedicated `--user-data-dir` for remote debugging; do not use the default everyday profile.
+
 ```python
 import asyncio
 from lexoid.api import browse
 
 async def main():
     result = await browse(
-        "Visit https://example.com and find the current enterprise plan price."
+        "Visit https://example.com and find the current enterprise plan price.",
+        # cdp_url="http://127.0.0.1:9222"
     )
     print(result.answer)
 
@@ -181,12 +208,10 @@ browser and `on_verification_required`, waits for a person to complete it to hon
 
 Lexoid provides a command-line interface for document parsing without writing Python code.
 
-## Installation
-
-The CLI is automatically available after installing Lexoid:
+The `lexoid` command is installed with the package. Check that it is available
+with:
 
 ```bash
-pip install lexoid
 lexoid --help
 ```
 

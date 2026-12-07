@@ -1,5 +1,4 @@
-"""
-Ghost browsing for URL parsing.
+"""Ghost browsing for URL parsing.
 
 This module provides an *opt-in*, agentic-browser-style way to fetch web pages
 for parsing. It layers three independently-useful capabilities on top of the
@@ -22,7 +21,7 @@ Browser acquisition supports three auto-selected modes:
 - ``cdp``: attach to an already-running real browser (e.g. Chrome started with
   ``--remote-debugging-port``) over the Chrome DevTools Protocol. This is the
   truest "ghost" — it reuses the real profile, cookies, fingerprint and
-  logged-in sessions. Configured via ``LEXOID_CDP_URL``.
+    logged-in sessions. Configured via ``BROWSE_CDP_URL``.
 - ``persistent``: launch a browser with a stable ``user_data_dir`` so cookies
   and fingerprint persist across runs.
 - ``fresh``: launch a throwaway stealth browser (closest to the legacy path).
@@ -193,7 +192,7 @@ class GhostConfig:
     no_viewport: Optional[bool] = None
     stealth: bool = True
     mute_audio: bool = True
-    highlight: bool = False  # browse action debugging; LEXOID_DEBUG_HIGHLIGHT=1
+    highlight: bool = False  # browse action debugging; BROWSE_DEBUG_HIGHLIGHT=1
     timeout_ms: int = 30000
     wait_until: str = "networkidle"  # domcontentloaded | load | networkidle
     wait_for_selector: Optional[str] = None
@@ -216,8 +215,7 @@ class GhostConfig:
 
     @classmethod
     def from_kwargs(cls, ghost_opts) -> "GhostConfig":
-        """
-        Build a config from the ``ghost`` kwarg (bool or dict) plus env vars.
+        """Build a config from the ``ghost`` kwarg (bool or dict) plus env vars.
 
         Returns an ``enabled=False`` config when nothing requests ghost mode, so
         callers keep the legacy behaviour by default.
@@ -230,9 +228,9 @@ class GhostConfig:
             opts = dict(ghost_opts)
         explicit = bool(ghost_opts)
 
-        env_cdp = os.getenv("LEXOID_CDP_URL")
-        env_profile = os.getenv("LEXOID_GHOST_PROFILE_DIR")
-        env_channel = os.getenv("LEXOID_GHOST_CHANNEL")
+        env_cdp = os.getenv("BROWSE_CDP_URL")
+        env_profile = os.getenv("BROWSE_GHOST_PROFILE_DIR")
+        env_channel = os.getenv("BROWSE_GHOST_CHANNEL")
         env_flag = os.getenv("LEXOID_GHOST", "").lower() in ("1", "true", "yes")
 
         cdp_url = opts.get("cdp_url", env_cdp)
@@ -261,8 +259,7 @@ class GhostConfig:
             highlight=bool(
                 pick(
                     "highlight",
-                    os.getenv("LEXOID_DEBUG_HIGHLIGHT", "").lower()
-                    in ("1", "true", "yes"),
+                    os.getenv("BROWSE_DEBUG_HIGHLIGHT", "").lower() in ("1", "true", "yes"),
                 )
             ),
             timeout_ms=int(pick("timeout_ms", 30000)),
@@ -291,8 +288,7 @@ class GhostConfig:
 
 
 def _get_async_playwright(cfg: GhostConfig):
-    """
-    Return an ``async_playwright`` factory and whether patchright is in use.
+    """Return an ``async_playwright`` factory and whether patchright is in use.
 
     Prefers patchright (stronger anti-detection) when stealth is requested and
     the package is installed; otherwise falls back to stock playwright.
@@ -303,9 +299,7 @@ def _get_async_playwright(cfg: GhostConfig):
 
             return async_playwright, True
         except ImportError:
-            logger.debug(
-                "patchright not installed; falling back to playwright + init-script stealth"
-            )
+            logger.debug("patchright not installed; falling back to playwright + init-script stealth")
     from playwright.async_api import async_playwright
 
     return async_playwright, False
@@ -340,12 +334,10 @@ def _system_chrome_user_data_roots() -> list[Path]:
     local_app_data = os.getenv("LOCALAPPDATA")
     if local_app_data:
         base = Path(local_app_data)
-        candidates.extend(
-            [
-                base / "Google" / "Chrome" / "User Data",
-                base / "Chromium" / "User Data",
-            ]
-        )
+        candidates.extend([
+            base / "Google" / "Chrome" / "User Data",
+            base / "Chromium" / "User Data",
+        ])
     roots: list[Path] = []
     for item in candidates:
         try:
@@ -409,9 +401,7 @@ def acquire_profile_lock(user_data_dir: str | os.PathLike[str]) -> ProfileDirect
 
     with _PROFILE_LOCK_GUARD:
         if profile_dir in _ACTIVE_PROFILE_DIRS:
-            raise RuntimeError(
-                f"Browser profile directory is already in use by another session: {profile_dir}"
-            )
+            raise RuntimeError(f"Browser profile directory is already in use by another session: {profile_dir}")
         handle = open(lock_path, "a+b")
         try:
             if sys.platform == "win32":
@@ -457,9 +447,7 @@ def _is_missing_channel_error(exc: BaseException, channel: str) -> bool:
     )
 
 
-async def launch_browser_with_config(
-    chromium: Any, cfg: GhostConfig, patchright_active: bool
-) -> tuple[Any, str]:
+async def launch_browser_with_config(chromium: Any, cfg: GhostConfig, patchright_active: bool) -> tuple[Any, str]:
     """Launch an ephemeral browser using Patchright hygiene and Chrome fallback."""
     channels, explicit = _candidate_channels(cfg)
     base_kwargs: dict[str, Any] = {
@@ -554,12 +542,8 @@ async def acquire_page(p, cfg: GhostConfig, patchright_active: bool):
     if cfg.cdp_url:
         # CDP attach — reuse the existing real context; do not create a new one.
         browser = await p.chromium.connect_over_cdp(cfg.cdp_url)
-        context = (
-            browser.contexts[0] if browser.contexts else await browser.new_context()
-        )
-        logger.debug(
-            "Ghost browser started: driver={}, mode=cdp, channel=attached", driver_name
-        )
+        context = browser.contexts[0] if browser.contexts else await browser.new_context()
+        logger.debug("Ghost browser started: driver={}, mode=cdp, channel=attached", driver_name)
         page = await context.new_page()
         try:
             yield page, "cdp"
@@ -632,9 +616,7 @@ async def acquire_page(p, cfg: GhostConfig, patchright_active: bool):
             try:
                 await browser.close()
             except Exception as e:
-                logger.debug(
-                    "Failed to close fresh browser during teardown; continuing: {}", e
-                )
+                logger.debug("Failed to close fresh browser during teardown; continuing: {}", e)
 
 
 async def _settle(page, cfg: GhostConfig, wait_for_load_state: bool = True):
@@ -867,11 +849,7 @@ async def _execute_action(page, cfg, action, elements, start_url):
     """
     kind = str(action.get("action", "")).lower()
     idx = action.get("index")
-    el = (
-        elements[int(idx)]
-        if idx is not None and 0 <= int(idx) < len(elements)
-        else None
-    )
+    el = elements[int(idx)] if idx is not None and 0 <= int(idx) < len(elements) else None
     # Track tab count so we can follow popups opened by the action.
     context = getattr(page, "context", None)
     allow_tab_switch = context is not None and not cfg.cdp_url
@@ -947,9 +925,7 @@ async def _execute_action(page, cfg, action, elements, start_url):
             if cfg.nav_same_domain and not _same_site(target, start_url):
                 outcome = "blocked: cross-domain"
             else:
-                await page.goto(
-                    target, wait_until="domcontentloaded", timeout=cfg.timeout_ms
-                )
+                await page.goto(target, wait_until="domcontentloaded", timeout=cfg.timeout_ms)
         elif kind == "back":
             await page.go_back(timeout=cfg.timeout_ms)
         elif kind == "refresh":
@@ -958,9 +934,7 @@ async def _execute_action(page, cfg, action, elements, start_url):
             selector = action.get("selector")
             text = action.get("text")
             if selector or text:
-                found = await _wait_for_condition(
-                    page, cfg, selector=selector, text=text
-                )
+                found = await _wait_for_condition(page, cfg, selector=selector, text=text)
                 outcome = "condition met" if found else "condition timed out"
             else:
                 seconds = float(action.get("seconds", 2) or 2)
@@ -977,16 +951,10 @@ async def _execute_action(page, cfg, action, elements, start_url):
     if pages_before is not None and len(context.pages) > pages_before:
         new_page = context.pages[-1]
         try:
-            await new_page.wait_for_load_state(
-                "domcontentloaded", timeout=cfg.timeout_ms
-            )
+            await new_page.wait_for_load_state("domcontentloaded", timeout=cfg.timeout_ms)
         except Exception:
             pass
-        if (
-            cfg.nav_same_domain
-            and new_page.url
-            and not _same_site(new_page.url, start_url)
-        ):
+        if cfg.nav_same_domain and new_page.url and not _same_site(new_page.url, start_url):
             try:
                 await new_page.close()
             except Exception:
@@ -1031,11 +999,7 @@ async def _run_agentic_navigation(page, cfg: GhostConfig, start_url=None):
         elements = await _collect_elements(page)
         listing = "\n".join(_format_element(i, e) for i, e in enumerate(elements))
         png = await _screenshot_with_marks(page, elements, cfg)
-        image_url = (
-            "data:image/png;base64," + base64.b64encode(png).decode("utf-8")
-            if png
-            else None
-        )
+        image_url = "data:image/png;base64," + base64.b64encode(png).decode("utf-8") if png else None
         title = await page.title()
 
         try:
@@ -1084,9 +1048,7 @@ async def _run_agentic_navigation(page, cfg: GhostConfig, start_url=None):
         if not action:
             break
         kind = str(action.get("action", "")).lower()
-        logger.info(
-            f"Ghost navigation step {step}: {kind} {action.get('reason', '')}".strip()
-        )
+        logger.info(f"Ghost navigation step {step}: {kind} {action.get('reason', '')}".strip())
         if kind == "done":
             success = await _wait_for_condition(
                 page,
@@ -1113,9 +1075,7 @@ async def _run_agentic_navigation(page, cfg: GhostConfig, start_url=None):
             detail.append(f"url={action['url']}")
         if action.get("direction"):
             detail.append(f"dir={action['direction']}")
-        history.append(
-            f"step {step}: {kind} {' '.join(detail)} -> {outcome}".replace("  ", " ")
-        )
+        history.append(f"step {step}: {kind} {' '.join(detail)} -> {outcome}".replace("  ", " "))
 
     try:
         await page.evaluate(_CLEAR_UIDS_JS)  # keep handles out of extracted HTML

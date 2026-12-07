@@ -16,7 +16,7 @@ from lexoid.core.browse.schemas import (
     PageArtifact,
 )
 
-_LIVE_PROFILE_DIR = Path(__file__).resolve().parents[2] / ".cache" / "lexoid-live-profile"
+_LIVE_PROFILE_DIR = Path(__file__).resolve().parents[2] / ".cache" / "browse-live-profile"
 
 
 @pytest.mark.asyncio
@@ -355,7 +355,7 @@ async def test_run_task_passes_headless_setting_to_browser_config():
 async def test_run_task_uses_cdp_url_from_environment(monkeypatch):
     from lexoid.core.browse import orchestrator
 
-    monkeypatch.setenv("LEXOID_CDP_URL", "http://localhost:9222")
+    monkeypatch.setenv("BROWSE_CDP_URL", "http://localhost:9222")
     seen_configs = []
 
     def fetcher(url, config):
@@ -639,9 +639,9 @@ async def test_browse_live_cdp_captures_and_retains_uspto_page():
     """Exercise the high-level API against an explicitly attached browser."""
     if not os.getenv("RUN_BROWSE_LIVE_TESTS"):
         pytest.skip("RUN_BROWSE_LIVE_TESTS is not enabled")
-    cdp_url = os.getenv("LEXOID_CDP_URL")
+    cdp_url = os.getenv("BROWSE_CDP_URL")
     if not cdp_url:
-        pytest.skip("LEXOID_CDP_URL is required for the live browse test")
+        pytest.skip("BROWSE_CDP_URL is required for the live browse test")
 
     result = await browse(
         "Go to https://tmsearch.uspto.gov/ and retrieve all cases related for Arash Samadani",
@@ -733,7 +733,7 @@ def _assert_expected_text(answer: str, expected_text: str | list[str]) -> None:
 async def test_end_to_end(query: str, expected_text: str | list[str]):
     """Run the live pipeline with a persistent profile.
 
-    Set LEXOID_GHOST_PROFILE_DIR to override the default .cache profile.
+    Set BROWSE_GHOST_PROFILE_DIR to override the default .cache profile.
     All strings in ``expected_text`` must appear in the answer.
     """
     if not os.getenv("RUN_BROWSE_LIVE_TESTS"):
@@ -768,7 +768,7 @@ async def test_end_to_end(query: str, expected_text: str | list[str]):
         query,
         model_config=_mc,
         headless=False,
-        user_data_dir=os.getenv("LEXOID_GHOST_PROFILE_DIR") or _LIVE_PROFILE_DIR,
+        user_data_dir=os.getenv("BROWSE_GHOST_PROFILE_DIR") or _LIVE_PROFILE_DIR,
         on_verification_required=_ask_person_to_verify,
     )
 

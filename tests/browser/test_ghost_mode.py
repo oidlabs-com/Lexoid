@@ -1,5 +1,4 @@
-"""
-Tests for ghost browsing (stealth/agentic URL parsing).
+"""Tests for ghost browsing (stealth/agentic URL parsing).
 
 These tests double as usage documentation for the `ghost` feature:
 
@@ -7,9 +6,9 @@ These tests double as usage documentation for the `ghost` feature:
 - Tune it with a dict:                       parse(url, ghost={"wait_until": "networkidle",
                                                                "auto_scroll": True,
                                                                "headless": False})
-- Attach to a running browser over CDP:      set LEXOID_CDP_URL=http://localhost:9222
+- Attach to a running browser over CDP:      set BROWSE_CDP_URL=http://localhost:9222
                                              (or ghost={"cdp_url": "http://localhost:9222"})
-- Persistent profile (cookies/login):        set LEXOID_GHOST_PROFILE_DIR=/path/to/profile
+- Persistent profile (cookies/login):        set BROWSE_GHOST_PROFILE_DIR=/path/to/profile
 - Agentic navigation before extraction:      parse(url, ghost={"navigate": True,
                                                                "nav_instruction": "open pricing",
                                                                "nav_model": "gpt-4o"})
@@ -32,10 +31,10 @@ import pytest
 from lexoid.core import ghost, utils
 from lexoid.core.ghost import (
     GhostConfig,
+    _execute_action,
     _format_element,
     _normalize_step_usage,
     _parse_action,
-    _execute_action,
     _wait_for_condition,
     ghost_get_html,
 )
@@ -46,10 +45,10 @@ TEST_URL = "https://quotes.toscrape.com/"
 TEST_URL_JS = "https://quotes.toscrape.com/js/"
 
 GHOST_ENV_VARS = [
-    "LEXOID_CDP_URL",
+    "BROWSE_CDP_URL",
     "LEXOID_GHOST",
-    "LEXOID_GHOST_PROFILE_DIR",
-    "LEXOID_GHOST_CHANNEL",
+    "BROWSE_GHOST_PROFILE_DIR",
+    "BROWSE_GHOST_CHANNEL",
 ]
 
 
@@ -113,19 +112,17 @@ def test_ghost_enable_via_bool_uses_sane_defaults():
 
 
 def test_ghost_dict_overrides_fields():
-    cfg = GhostConfig.from_kwargs(
-        {
-            "wait_until": "load",
-            "headless": False,
-            "auto_scroll": False,
-            "timeout_ms": 5000,
-            "mute_audio": False,
-            "navigate": True,
-            "nav_instruction": "open the pricing tab",
-            "nav_model": "gpt-4o",
-            "nav_max_steps": 3,
-        }
-    )
+    cfg = GhostConfig.from_kwargs({
+        "wait_until": "load",
+        "headless": False,
+        "auto_scroll": False,
+        "timeout_ms": 5000,
+        "mute_audio": False,
+        "navigate": True,
+        "nav_instruction": "open the pricing tab",
+        "nav_model": "gpt-4o",
+        "nav_max_steps": 3,
+    })
     assert cfg.enabled is True
     assert cfg.wait_until == "load"
     assert cfg.headless is False
@@ -140,7 +137,7 @@ def test_ghost_dict_overrides_fields():
 
 def test_ghost_cdp_via_env_enables_attach_mode(monkeypatch):
     # Setting the CDP endpoint alone is enough to enable ghost (CDP attach mode).
-    monkeypatch.setenv("LEXOID_CDP_URL", "http://localhost:9222")
+    monkeypatch.setenv("BROWSE_CDP_URL", "http://localhost:9222")
     cfg = GhostConfig.from_kwargs(None)
     assert cfg.enabled is True
     assert cfg.cdp_url == "http://localhost:9222"
@@ -148,14 +145,14 @@ def test_ghost_cdp_via_env_enables_attach_mode(monkeypatch):
 
 def test_ghost_flag_and_profile_via_env(monkeypatch):
     monkeypatch.setenv("LEXOID_GHOST", "1")
-    monkeypatch.setenv("LEXOID_GHOST_PROFILE_DIR", "/tmp/ghost-profile")
+    monkeypatch.setenv("BROWSE_GHOST_PROFILE_DIR", "/tmp/ghost-profile")
     cfg = GhostConfig.from_kwargs(None)
     assert cfg.enabled is True
     assert cfg.user_data_dir == "/tmp/ghost-profile"
 
 
 def test_dict_cdp_url_overrides_env(monkeypatch):
-    monkeypatch.setenv("LEXOID_CDP_URL", "http://env:9222")
+    monkeypatch.setenv("BROWSE_CDP_URL", "http://env:9222")
     cfg = GhostConfig.from_kwargs({"cdp_url": "http://explicit:9999"})
     assert cfg.cdp_url == "http://explicit:9999"
 
@@ -177,19 +174,15 @@ def test_patchright_hygiene_defaults_and_viewport_resolution(monkeypatch):
     headed_cfg = GhostConfig.from_kwargs({"headless": False})
     assert ghost.resolve_no_viewport(headed_cfg) is True
 
-    explicit_viewport_cfg = GhostConfig.from_kwargs(
-        {"headless": False, "no_viewport": False}
-    )
+    explicit_viewport_cfg = GhostConfig.from_kwargs({"headless": False, "no_viewport": False})
     assert ghost.resolve_no_viewport(explicit_viewport_cfg) is False
 
-    monkeypatch.setenv("LEXOID_GHOST_CHANNEL", "chrome")
+    monkeypatch.setenv("BROWSE_GHOST_CHANNEL", "chrome")
     env_channel_cfg = GhostConfig.from_kwargs(True)
     assert env_channel_cfg.channel == "chrome"
 
 
-def test_dedicated_profile_rejects_system_chrome_dir_and_prevents_concurrent_share(
-    tmp_path, monkeypatch
-):
+def test_dedicated_profile_rejects_system_chrome_dir_and_prevents_concurrent_share(tmp_path, monkeypatch):
     fake_home = tmp_path / "home"
     system_chrome = fake_home / "Library" / "Application Support" / "Google" / "Chrome"
     (system_chrome / "Default").mkdir(parents=True)
@@ -214,9 +207,7 @@ def test_dedicated_profile_rejects_system_chrome_dir_and_prevents_concurrent_sha
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("patchright_active", [True, False])
-async def test_launch_helpers_apply_patchright_settings_and_channel_fallback(
-    tmp_path, patchright_active
-):
+async def test_launch_helpers_apply_patchright_settings_and_channel_fallback(tmp_path, patchright_active):
     calls = []
 
     class _FakeChromium:
@@ -265,12 +256,8 @@ async def test_launch_helpers_apply_patchright_settings_and_channel_fallback(
 
     calls.clear()
     unmuted_cfg = GhostConfig.from_kwargs({"mute_audio": False})
-    await ghost.launch_browser_with_config(
-        _FakeChromium(), unmuted_cfg, patchright_active=patchright_active
-    )
-    assert calls[-1][2].get("args") == (
-        None if patchright_active else list(ghost._STOCK_PLAYWRIGHT_ARGS)
-    )
+    await ghost.launch_browser_with_config(_FakeChromium(), unmuted_cfg, patchright_active=patchright_active)
+    assert calls[-1][2].get("args") == (None if patchright_active else list(ghost._STOCK_PLAYWRIGHT_ARGS))
 
     calls.clear()
     _, fallback_channel = await ghost.launch_persistent_context_with_config(
@@ -305,21 +292,15 @@ async def test_launch_helpers_apply_patchright_settings_and_channel_fallback(
 
 
 def test_format_element_marks_role_and_offscreen():
-    on = _format_element(
-        0, {"tag": "button", "role": "", "text": "Buy", "in_viewport": True}
-    )
+    on = _format_element(0, {"tag": "button", "role": "", "text": "Buy", "in_viewport": True})
     assert on == "[0] <button> Buy"
-    off = _format_element(
-        3, {"tag": "a", "role": "link", "text": "Next", "in_viewport": False}
-    )
+    off = _format_element(3, {"tag": "a", "role": "link", "text": "Next", "in_viewport": False})
     assert off == "[3] <a role=link> (off-screen) Next"
 
 
 def test_for_child_disables_agentic_navigation():
     # During recursive crawls, only the root URL runs the (costly) agentic loop.
-    cfg = GhostConfig.from_kwargs(
-        {"navigate": True, "nav_instruction": "x", "wait_until": "load"}
-    )
+    cfg = GhostConfig.from_kwargs({"navigate": True, "nav_instruction": "x", "wait_until": "load"})
     child = cfg.for_child()
     assert child.navigate is False
     assert child.nav_instruction is None
@@ -330,9 +311,7 @@ def test_for_child_disables_agentic_navigation():
 
 def test_from_kwargs_preserves_resolved_child_config():
     """Recursive callers can reuse a child config without losing options."""
-    child = GhostConfig.from_kwargs(
-        {"navigate": True, "nav_instruction": "x", "wait_until": "load"}
-    ).for_child()
+    child = GhostConfig.from_kwargs({"navigate": True, "nav_instruction": "x", "wait_until": "load"}).for_child()
 
     assert GhostConfig.from_kwargs(child) is child
 
@@ -400,9 +379,7 @@ def test_token_usage_threaded_into_result(monkeypatch):
     """When the agentic loop runs, its LLM token usage appears in the result."""
     fake_html = "<html><head><title>T</title></head><body><h1>Hi</h1></body></html>"
     fake_usage = {"input": 120, "output": 30, "total": 150}
-    monkeypatch.setattr(
-        ghost, "ghost_get_html", lambda url, cfg: (fake_html, fake_usage)
-    )
+    monkeypatch.setattr(ghost, "ghost_get_html", lambda url, cfg: (fake_html, fake_usage))
 
     content = utils.read_html_content("https://example.com", ghost_opts=True)
     assert content["token_usage"] == fake_usage
@@ -412,18 +389,14 @@ def test_no_token_usage_key_when_navigation_did_not_run(monkeypatch):
     """A plain ghost fetch (no agentic loop) adds no token_usage key."""
     fake_html = "<html><head><title>T</title></head><body><h1>Hi</h1></body></html>"
     zero_usage = {"input": 0, "output": 0, "total": 0}
-    monkeypatch.setattr(
-        ghost, "ghost_get_html", lambda url, cfg: (fake_html, zero_usage)
-    )
+    monkeypatch.setattr(ghost, "ghost_get_html", lambda url, cfg: (fake_html, zero_usage))
 
     content = utils.read_html_content("https://example.com", ghost_opts=True)
     assert "token_usage" not in content
 
 
 def test_disabled_ghost_returns_none_html():
-    html, usage = ghost.ghost_get_html(
-        "https://example.com", GhostConfig(enabled=False)
-    )
+    html, usage = ghost.ghost_get_html("https://example.com", GhostConfig(enabled=False))
     assert html is None
     assert usage == {"input": 0, "output": 0, "total": 0}
 
@@ -540,9 +513,7 @@ def test_agentic_loop_accumulates_usage_and_executes_actions(monkeypatch):
             "usage": {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120},
         }
 
-    monkeypatch.setattr(
-        "lexoid.core.parse_type.llm_parser.create_response", fake_create_response
-    )
+    monkeypatch.setattr("lexoid.core.parse_type.llm_parser.create_response", fake_create_response)
 
     cfg = GhostConfig(
         enabled=True,
@@ -568,9 +539,11 @@ def test_normalize_step_usage_accepts_both_provider_shapes():
         "total": 14,
     }
     # OpenAI/Anthropic-style keys.
-    assert _normalize_step_usage(
-        {"input_tokens": 10, "output_tokens": 4, "total_tokens": 14}
-    ) == {"input": 10, "output": 4, "total": 14}
+    assert _normalize_step_usage({"input_tokens": 10, "output_tokens": 4, "total_tokens": 14}) == {
+        "input": 10,
+        "output": 4,
+        "total": 14,
+    }
     # Missing total is derived from input + output.
     assert _normalize_step_usage({"input_tokens": 10, "output_tokens": 4}) == {
         "input": 10,
@@ -704,9 +677,7 @@ def test_agentic_loop_stops_on_no_progress(monkeypatch):
         "lexoid.core.parse_type.llm_parser.create_response",
         _scripted_create_response(calls, ['{"action": "scroll", "direction": "down"}']),
     )
-    cfg = GhostConfig(
-        enabled=True, navigate=True, nav_instruction="x", nav_max_steps=10
-    )
+    cfg = GhostConfig(enabled=True, navigate=True, nav_instruction="x", nav_max_steps=10)
     page = _FakePage()  # static state -> sig never changes
     asyncio.run(ghost._run_agentic_navigation(page, cfg))
     assert calls["n"] <= 3  # stalled out, didn't run all 10 steps
@@ -715,9 +686,7 @@ def test_agentic_loop_stops_on_no_progress(monkeypatch):
 def test_same_site_compares_registrable_domain():
     from lexoid.core.ghost import _same_site
 
-    assert _same_site(
-        "https://quotes.toscrape.com/page/2/", "https://quotes.toscrape.com/"
-    )
+    assert _same_site("https://quotes.toscrape.com/page/2/", "https://quotes.toscrape.com/")
     assert _same_site("https://www.example.com/a", "https://api.example.com/b")
     assert not _same_site("https://example.com", "https://evil.com")
 
@@ -748,17 +717,15 @@ def test_new_agentic_config_defaults_and_overrides():
     assert cfg.nav_settle_idle_ms == 500
     assert cfg.nav_success_selector is None
     assert cfg.nav_success_text is None
-    cfg2 = GhostConfig.from_kwargs(
-        {
-            "screenshot_max_dim": 800,
-            "nav_history_steps": 3,
-            "nav_same_domain": False,
-            "nav_wait_max_ms": 7000,
-            "nav_settle_idle_ms": 800,
-            "nav_success_selector": "#result",
-            "nav_success_text": "No case found",
-        }
-    )
+    cfg2 = GhostConfig.from_kwargs({
+        "screenshot_max_dim": 800,
+        "nav_history_steps": 3,
+        "nav_same_domain": False,
+        "nav_wait_max_ms": 7000,
+        "nav_settle_idle_ms": 800,
+        "nav_success_selector": "#result",
+        "nav_success_text": "No case found",
+    })
     assert cfg2.screenshot_max_dim == 800
     assert cfg2.nav_history_steps == 3
     assert cfg2.nav_same_domain is False
@@ -830,9 +797,7 @@ async def test_stealth_hides_webdriver_flag():
     assert mode == "fresh"
     assert webdriver_on is None  # hidden by the stealth init script
 
-    _mode, webdriver_off = await _acquire_and_probe(
-        {"headless": True, "stealth": False}
-    )
+    _mode, webdriver_off = await _acquire_and_probe({"headless": True, "stealth": False})
     assert webdriver_off is True  # plain automation leaks navigator.webdriver
 
 
@@ -871,9 +836,7 @@ async def test_set_of_marks_overlay_drawn_then_removed():
             assert png  # non-empty screenshot bytes
 
             # The overlay must be gone after the screenshot is taken.
-            leaked = await page.evaluate(
-                "() => !!document.getElementById('lexoid-som')"
-            )
+            leaked = await page.evaluate("() => !!document.getElementById('lexoid-som')")
             assert leaked is False
 
 
@@ -914,9 +877,7 @@ def test_cdp_attach_reuses_running_browser_and_leaves_it_alive():
                 time.sleep(0.25)
         assert up, "CDP endpoint did not come up"
 
-        cfg = GhostConfig.from_kwargs(
-            {"cdp_url": endpoint, "timeout_ms": 25000, "auto_scroll": False}
-        )
+        cfg = GhostConfig.from_kwargs({"cdp_url": endpoint, "timeout_ms": 25000, "auto_scroll": False})
         html, usage = ghost_get_html(TEST_URL, cfg)
         assert html is not None and "Einstein" in html
         # Attaching must NOT close the user's browser.

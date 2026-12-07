@@ -185,6 +185,12 @@ browse (Preview)
    * **Assessor**: Evaluates cumulative evidence per candidate record and proposes next actions (``paginate``, ``investigate``, or ``stop``).
    * **Synthesizer**: Synthesizes verified findings citing exact claim IDs with separate structured evaluative assessments.
 
+    Use ``cdp_url`` when the task should run in an existing visible browser,
+    reuse its signed-in session, or require a person to complete a verification
+    challenge. Use the default locally launched browser for isolated, repeatable
+    tasks. Use ``user_data_dir`` to preserve cookies and sessions between runs
+    without attaching to an already-running browser.
+
    The navigator is instructed not to log in, create accounts, accept legal
    agreements, purchase, bind coverage, pay, or book, and to stop when required
    information, authentication, or consequential consent is needed. These are
@@ -195,10 +201,13 @@ browse (Preview)
 
    :param query: Natural language prompt specifying goal, seed URL/service, and constraints, or a pre-planned :class:`~lexoid.core.browse.schemas.BrowseTask`.
    :param model_config: Model mapping or model name. Can be a single model string (applied to all roles), a dictionary, or a :class:`~lexoid.core.browse.schemas.BrowseModelConfig` overriding individual roles (``planner``, ``navigator``, ``assessor``, ``extractor``, ``synthesizer``) and their reasoning parameters.
-   :param cdp_url: Chrome DevTools Protocol endpoint (e.g. ``"http://localhost:9222"``) to connect to an existing browser session.
-   :param user_data_dir: Dedicated persistent browser profile directory, so site
-      cookies and sessions carry over between runs. Not your everyday Chrome
-      profile.
+   :param cdp_url: Chrome DevTools Protocol endpoint (e.g. ``"http://127.0.0.1:9222"``) to connect to an existing Chrome or Chromium session launched with ``--remote-debugging-port=9222`` and a dedicated ``--user-data-dir``. macOS and Linux launch examples are in :doc:`cli`.
+   :param user_data_dir: Dedicated persistent profile directory for a locally
+        launched browser, so cookies and sessions carry over between runs. If
+        omitted, ``BROWSE_GHOST_PROFILE_DIR`` is used when set; otherwise Lexoid
+        launches a fresh, non-persistent browser context. With ``cdp_url``, the
+        attached browser's profile is used instead. Do not use your everyday
+        Chrome profile (recommended).
    :param headless: Run the browser in headless mode (default ``True``).
    :param limits: Resource constraints. ``max_steps`` caps browser actions across
       the task (default 50); ``max_steps_per_run`` caps actions in each navigator

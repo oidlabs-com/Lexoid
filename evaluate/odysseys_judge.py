@@ -27,7 +27,7 @@ DEFAULT_BROWSER_MODEL = "gpt-6.2-sol"
 MAX_DEADLINE_SECONDS = 7_200.0
 DEFAULT_PROFILE_DIR = Path(
     os.getenv(
-        "ODYSSEYS_SMOKE_PROFILE_DIR",
+        "BROWSE_GHOST_PROFILE_DIR",
         "evaluate/runs/.browser-profile",
     )
 )

@@ -252,7 +252,7 @@ class _FakeHighlightHandle:
     ],
 )
 async def test_highlight_only_when_browser_is_visible(monkeypatch, options, expected):
-    monkeypatch.delenv("LEXOID_DEBUG_HIGHLIGHT", raising=False)
+    monkeypatch.delenv("BROWSE_DEBUG_HIGHLIGHT", raising=False)
     monkeypatch.setattr(browse_session, "_HIGHLIGHT_MS", 0)
     session = GhostBrowserSession(GhostConfig.from_kwargs(options))
     handle = _FakeHighlightHandle()
@@ -264,7 +264,7 @@ async def test_highlight_only_when_browser_is_visible(monkeypatch, options, expe
 
 
 def test_highlight_debug_environment_can_be_overridden(monkeypatch):
-    monkeypatch.setenv("LEXOID_DEBUG_HIGHLIGHT", "1")
+    monkeypatch.setenv("BROWSE_DEBUG_HIGHLIGHT", "1")
     assert GhostConfig.from_kwargs(True).highlight is True
     assert GhostConfig.from_kwargs({"highlight": False}).highlight is False
 
