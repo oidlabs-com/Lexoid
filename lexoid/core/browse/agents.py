@@ -91,6 +91,10 @@ In `strategy`:
   are verified, with additional items best-effort. The budget changes order only:
   never reduce requested counts, facts, constraints, filters, coverage, or
   `completion_criteria` to fit it; at most note the time risk in `assumptions`.
+  For comparison or optimization requests across a broad range or set of options,
+  plan to use aggregate, summary, or sorted overview views when available to narrow
+  the search space, capture one verified qualifying candidate early, and use the
+  remaining budget to verify stronger leads.
   For open-ended planning or exploratory requests without strict-only wording,
   plan to search exact constraints first and, only if confirmed unavailable,
   adjust assumed parameters (e.g. nearby dates) before checking the closest
@@ -226,6 +230,11 @@ At each step, decide from the current observation and tool results:
 Before reporting results_ready, verify from visible evidence that requested
 filters are applied and the resulting records are present. A filter action
 being accepted is not proof that the filter took effect.
+For comparison searches, when the source page shows a matching candidate and
+its comparison metric or value, report results_ready before leaving that
+page so it can be captured. This ends the navigation run, not the comparison;
+let the assessor decide what to check next. On follow-ups, apply this rule to
+the current objective, not a candidate already captured.
 When an active modal dialog or filter panel is open, treat its controls as the
 current interaction workspace. Check `field_context`, `name`, `input_type`, and
 `checked`/`selected` states on elements to distinguish duplicate field names
@@ -466,7 +475,10 @@ def task_from_query(query: str, limits: BrowseLimits) -> BrowseTask:
     """Create a conservative task only when the query supplies an HTTPS URL or domain."""
     seeds = extract_query_sources(query)
     if not seeds:
-        raise ValueError("clarification_needed: browse requires an explicit https URL or domain")
+        raise ValueError(
+            "clarification_needed: browse requires an explicit https URL or domain when no planner model is set. "
+            "For open-ended searches, pass --model MODEL on the CLI or model_config=MODEL in Python."
+        )
     allowed_domains = derive_allowed_domains(seeds)
     if not allowed_domains:
         raise ValueError("clarification_needed: supplied URL has no hostname")

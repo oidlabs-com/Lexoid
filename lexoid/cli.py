@@ -8,7 +8,10 @@ from pathlib import Path
 from typing import Optional
 
 import click
-from lexoid.api import ParserType
+from loguru import logger
+from pydantic import ValidationError
+
+from lexoid.api import DEFAULT_BROWSE_PROFILE_DIR, ParserType
 from lexoid.api import browse as api_browse
 from lexoid.api import parse as api_parse
 from lexoid.api import parse_to_latex as api_parse_to_latex
@@ -20,8 +23,6 @@ from lexoid.core.browse.schemas import (
     BrowseResult,
 )
 from lexoid.core.utils import get_default_llm_config
-from loguru import logger
-from pydantic import ValidationError
 
 API_KEY_ENV_VARS = {
     "openai": "OPENAI_API_KEY",
@@ -35,7 +36,7 @@ API_KEY_ENV_VARS = {
     "ollama": None,
     "local": None,  # Local models don't require an API key
 }
-API_PROVIDER_CHOICES = [k for k in API_KEY_ENV_VARS.keys() if k != "local"]
+API_PROVIDER_CHOICES = [k for k in API_KEY_ENV_VARS if k != "local"]
 DEFAULT_SCHEMA_LLM = "gpt-4o-mini"
 
 
@@ -81,22 +82,18 @@ def api_key_env_var(api_provider: str) -> Optional[str]:
 def check_api_key(api_provider: str) -> bool:
     """Check if required API key is set for provider."""
     key_name = api_key_env_var(api_provider)
-    if key_name and not os.getenv(key_name):
-        return False
-    return True
+    return not key_name or bool(os.getenv(key_name))
 
 
 def ensure_api_key(api_provider: str, *, required: bool) -> bool:
     """Validate the configured API key for a provider."""
-    has_key = check_api_key(api_provider)
-    if has_key:
+    if check_api_key(api_provider):
         return True
 
     if required:
         key_name = api_key_env_var(api_provider) or f"{api_provider.upper()}_API_KEY"
         raise click.ClickException(
-            f"API key required for {api_provider.upper()}. "
-            f"Please set {key_name} environment variable."
+            f"API key required for {api_provider.upper()}. Please set {key_name} environment variable."
         )
 
     return False
@@ -119,9 +116,7 @@ def infer_api_provider(model: str) -> str:
         if "turbo" in model_lower or model == "meta-llama/Llama-Vision-Free":
             return "together"
         return "huggingface"
-    if any(
-        model_lower.startswith(prefix) for prefix in ["microsoft", "google", "qwen"]
-    ):
+    if any(model_lower.startswith(prefix) for prefix in ["microsoft", "google", "qwen"]):
         return "openrouter"
     if model_lower.startswith("accounts/fireworks"):
         return "fireworks"
@@ -139,13 +134,16 @@ def infer_api_provider(model: str) -> str:
 
 def resolve_api_provider(model: str, api: Optional[str] = None) -> str:
     """Resolve the API provider from an explicit override or model name."""
-    return api or infer_api_provider(model)
+    try:
+        return api or infer_api_provider(model)
+    except ValueError as error:
+        raise click.ClickException(str(error))
 
 
 def load_schema_definition(schema: str) -> dict:
     """Load a schema from a path or inline JSON string."""
     schema_path = Path(schema).expanduser()
-    if schema_path.exists() and schema_path.is_file():
+    if schema_path.is_file():
         try:
             return json.loads(schema_path.read_text(encoding="utf-8"))
         except json.JSONDecodeError as error:
@@ -154,9 +152,7 @@ def load_schema_definition(schema: str) -> dict:
     try:
         return json.loads(schema)
     except json.JSONDecodeError as error:
-        raise click.ClickException(
-            f"Schema must be valid JSON (file or inline string): {error}"
-        )
+        raise click.ClickException(f"Schema must be valid JSON (file or inline string): {error}")
 
 
 def resolve_browse_model_config(
@@ -171,24 +167,16 @@ def resolve_browse_model_config(
     try:
         config_data = json.loads(model_config_file.read_text(encoding="utf-8"))
     except OSError as error:
-        raise click.ClickException(
-            f"Could not read model config file {model_config_file}: {error}"
-        )
+        raise click.ClickException(f"Could not read model config file {model_config_file}: {error}")
     except json.JSONDecodeError as error:
-        raise click.ClickException(
-            f"Invalid JSON in model config file {model_config_file}: {error}"
-        )
+        raise click.ClickException(f"Invalid JSON in model config file {model_config_file}: {error}")
     if not isinstance(config_data, dict):
-        raise click.ClickException(
-            f"Model config file {model_config_file} must contain a JSON object."
-        )
+        raise click.ClickException(f"Model config file {model_config_file} must contain a JSON object.")
 
     try:
         return BrowseModelConfig.model_validate(config_data)
     except ValidationError as error:
-        raise click.ClickException(
-            f"Invalid model config in {model_config_file}: {error}"
-        )
+        raise click.ClickException(f"Invalid model config in {model_config_file}: {error}")
 
 
 def format_browse_output(result: BrowseResult, output_format: str) -> str:
@@ -198,9 +186,7 @@ def format_browse_output(result: BrowseResult, output_format: str) -> str:
     return result.answer
 
 
-def show_browse_summary(
-    result: BrowseResult, output_format: str, to_file: bool = False
-) -> None:
+def show_browse_summary(result: BrowseResult, output_format: str, to_file: bool = False) -> None:
     """Display browse metadata for markdown output to stderr (for piping)."""
     if output_format != "markdown" or to_file:
         return
@@ -228,9 +214,7 @@ def write_output(output_path: Path | None, content: str, success_message: str) -
     """
     if output_path:
         output_path.write_text(content, encoding="utf-8")
-        click.secho(
-            f"✅ {success_message} Output saved to: {output_path}", fg="green", err=True
-        )
+        click.secho(f"✅ {success_message} Output saved to: {output_path}", fg="green", err=True)
         return
 
     # Write only content to stdout for clean piping; status to stderr
@@ -261,7 +245,6 @@ def handle_cli_error(error: Exception, verbose: bool) -> None:
 @click.version_option()
 def app():
     """Lexoid: Turn documents and live websites into agent-ready context with parsing and evidence-grounded browser automation."""
-    pass
 
 
 @app.command()
@@ -357,31 +340,17 @@ def parse(
                 api_provider = resolve_api_provider(default_model, api)
             except ValueError as e:
                 raise click.ClickException(str(e))
+            ensure_api_key(api_provider, required=True)
 
+        elif parser_enum == ParserType.AUTO and api:
+            api_provider = api
+            # Warn only: AUTO may still route to STATIC_PARSE.
             if not ensure_api_key(api_provider, required=False):
                 click.secho(
                     f"⚠️  Warning: API key for {api_provider.upper()} not found",
                     fg="yellow",
                     err=True,
                 )
-                key_name = (
-                    api_key_env_var(api_provider) or f"{api_provider.upper()}_API_KEY"
-                )
-                raise click.ClickException(
-                    f"API key required for {api_provider.upper()}. "
-                    f"Please set {key_name} environment variable."
-                )
-
-        elif parser_enum == ParserType.AUTO:
-            if api:
-                api_provider = api
-                # warn if API key missing but do not fail here; core may choose STATIC_PARSE
-                if not ensure_api_key(api_provider, required=False):
-                    click.secho(
-                        f"⚠️  Warning: API key for {api_provider.upper()} not found",
-                        fg="yellow",
-                        err=True,
-                    )
 
         click.echo("🔄 Parsing document...", err=True)
         kwargs = {
@@ -397,18 +366,15 @@ def parse(
 
         try:
             result = api_parse(input_path, parser_enum, **kwargs)
+        except click.ClickException:
+            raise
         except ValueError as e:
             raise click.ClickException(str(e))
         except Exception as e:
-            # Re-raise click exceptions as-is, convert others
-            if isinstance(e, click.ClickException):
-                raise
-            raise click.ClickException(f"Parsing failed: {str(e)}")
+            raise click.ClickException(f"Parsing failed: {e}")
 
         output_content = format_parse_output(result, output_format)
-
         write_output(output_path, output_content, "Successfully parsed!")
-
         show_parse_summary(result, output_format, to_file=output_path is not None)
 
     except click.ClickException:
@@ -484,18 +450,10 @@ def schema(
         input_path = validate_input_file(input)
         output_path = validate_output_path(output)
         schema_dict = load_schema_definition(schema)
+        example_data = load_schema_definition(example_schema) if example_schema else None
 
-        try:
-            api = resolve_api_provider(model, api)
-        except ValueError as e:
-            raise click.ClickException(str(e))
-
+        api = resolve_api_provider(model, api)
         ensure_api_key(api, required=True)
-
-        # Load example schema if provided
-        example_data = None
-        if example_schema:
-            example_data = load_schema_definition(example_schema)
 
         click.echo("🔄 Extracting structured data...", err=True)
         try:
@@ -507,12 +465,12 @@ def schema(
                 example_schema=example_data,
                 fill_single_schema=fill_single_schema,
             )
+        except click.ClickException:
+            raise
         except ValueError as e:
             raise click.ClickException(str(e))
         except Exception as e:
-            if isinstance(e, click.ClickException):
-                raise
-            raise click.ClickException(f"Schema extraction failed: {str(e)}")
+            raise click.ClickException(f"Schema extraction failed: {e}")
 
         output_json = json.dumps(result, indent=2, ensure_ascii=False)
         write_output(output_path, output_json, "Successfully extracted!")
@@ -561,8 +519,10 @@ def schema(
 @click.option(
     "--user-data-dir",
     type=click.Path(),
-    default=None,
-    help="Dedicated persistent browser profile directory",
+    default=DEFAULT_BROWSE_PROFILE_DIR,
+    envvar="BROWSE_GHOST_PROFILE_DIR",
+    show_default=True,
+    help="Persistent browser profile directory (env: BROWSE_GHOST_PROFILE_DIR)",
 )
 @click.option(
     "--channel",
@@ -649,17 +609,14 @@ def browse(
         model_config = resolve_browse_model_config(model, model_config_file)
         output_path = validate_output_path(output)
 
-        limit_kwargs: dict[str, int | float] = {}
-        if max_steps is not None:
-            limit_kwargs["max_steps"] = max_steps
-        if max_pages is not None:
-            limit_kwargs["max_pages"] = max_pages
-        if max_duration_s is not None:
-            limit_kwargs["max_duration_s"] = max_duration_s
-        if timeout_ms is not None:
-            limit_kwargs["timeout_ms"] = timeout_ms
-        if verification_timeout_ms is not None:
-            limit_kwargs["verification_timeout_ms"] = verification_timeout_ms
+        limit_options = {
+            "max_steps": max_steps,
+            "max_pages": max_pages,
+            "max_duration_s": max_duration_s,
+            "timeout_ms": timeout_ms,
+            "verification_timeout_ms": verification_timeout_ms,
+        }
+        limit_kwargs = {name: value for name, value in limit_options.items() if value is not None}
         limits = BrowseLimits(**limit_kwargs) if limit_kwargs else None
 
         click.echo("🔄 Running web-operator task...", err=True)
@@ -677,11 +634,11 @@ def browse(
                     default_search_url=default_search_url,
                 )
             )
+        except click.ClickException:
+            raise
         except ValueError as error:
             raise click.ClickException(str(error))
         except Exception as error:
-            if isinstance(error, click.ClickException):
-                raise
             raise click.ClickException(f"Browse task failed: {error}")
 
         output_content = format_browse_output(result, output_format)
@@ -735,22 +692,18 @@ def latex(input, output, model, api, verbose):
         input_path = validate_input_file(input)
         output_path = validate_output_path(output)
 
-        try:
-            api = resolve_api_provider(model, api)
-        except ValueError as e:
-            raise click.ClickException(str(e))
-
+        api = resolve_api_provider(model, api)
         ensure_api_key(api, required=True)
 
         click.echo("🔄 Converting to LaTeX...", err=True)
         try:
             result = api_parse_to_latex(input_path, api=api, model=model)
+        except click.ClickException:
+            raise
         except ValueError as e:
             raise click.ClickException(str(e))
         except Exception as e:
-            if isinstance(e, click.ClickException):
-                raise
-            raise click.ClickException(f"LaTeX conversion failed: {str(e)}")
+            raise click.ClickException(f"LaTeX conversion failed: {e}")
 
         write_output(output_path, result, "Successfully converted!")
 

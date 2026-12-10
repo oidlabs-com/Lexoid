@@ -60,6 +60,8 @@ from lexoid.core.utils import (
     split_pdf,
 )
 
+DEFAULT_BROWSE_PROFILE_DIR = "~/.cache/lexoid/browser-profile"
+
 
 class ParserType(Enum):
     LLM_PARSE = "LLM_PARSE"
@@ -83,7 +85,7 @@ async def browse(
     *,
     model_config: str | BrowseModelConfig | dict[str, Any] | None = None,
     cdp_url: str | None = None,
-    user_data_dir: str | os.PathLike[str] | None = None,
+    user_data_dir: str | os.PathLike[str] | None = DEFAULT_BROWSE_PROFILE_DIR,
     channel: str | None = None,
     headless: bool = True,
     mute_audio: bool = True,
@@ -104,8 +106,11 @@ async def browse(
     Pass a single model string to use that model for all roles, or a mapping/BrowseModelConfig
       to override individual roles. Lexoid retains browser lifecycle, policy,
       provenance, pagination, and tab ownership.
-    Pass ``user_data_dir`` (or set ``BROWSE_GHOST_PROFILE_DIR``) to use a
-      dedicated persistent browser profile, and ``channel`` (or
+    Uses ``~/.cache/lexoid/browser-profile`` by default. Set
+    ``BROWSE_GHOST_PROFILE_DIR`` to override that default, or pass
+    ``user_data_dir`` to select a profile explicitly. Pass ``None`` for a
+    temporary profile without persistent browser data. Only one run can use a
+    profile at a time. Set ``channel`` (or
     ``BROWSE_GHOST_CHANNEL``) to select a specific browser distribution such
       as ``"chrome"`` (auto-preferred with Chromium fallback when unset).
     Locally launched Chromium browsers require an environment that supports
@@ -148,6 +153,8 @@ async def browse(
         except ValueError as error:
             raise ValueError(f"{BrowseErrorCode.MODEL_UNSUPPORTED.value}: {model}") from error
     effective_limits = limits or BrowseLimits()
+    if user_data_dir == DEFAULT_BROWSE_PROFILE_DIR:
+        user_data_dir = os.getenv("BROWSE_GHOST_PROFILE_DIR") or user_data_dir
     async with AsyncExitStack() as clients:
 
         def role_client(role: str) -> ChatClient | None:

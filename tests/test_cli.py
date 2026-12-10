@@ -45,6 +45,8 @@ def run_lexoid_module(*args):
                 "--headless",
                 "--headed",
                 "--cdp-url",
+                "--user-data-dir",
+                "~/.cache/lexoid/browser-profile",
                 "--max-steps",
                 "--max-pages",
                 "--format",

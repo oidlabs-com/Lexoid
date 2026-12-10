@@ -574,8 +574,9 @@ async def run_task(
     }
     if cdp_url is not None:
         ghost_kwargs["cdp_url"] = cdp_url
-    if user_data_dir is not None:
-        ghost_kwargs["user_data_dir"] = str(user_data_dir)
+    ghost_kwargs["user_data_dir"] = (
+        str(user_data_dir) if user_data_dir is not None else None
+    )
     if channel is not None:
         ghost_kwargs["channel"] = channel
     cfg = GhostConfig.from_kwargs(ghost_kwargs)

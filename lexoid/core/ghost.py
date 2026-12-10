@@ -55,6 +55,11 @@ _STOCK_PLAYWRIGHT_ARGS = [
 _PROFILE_LOCK_GUARD = threading.Lock()
 _ACTIVE_PROFILE_DIRS: set[Path] = set()
 
+
+class ProfileInUseError(RuntimeError):
+    """A persistent browser profile is already locked by another session."""
+
+
 # Hand-rolled stealth patches, applied via add_init_script only when patchright
 # is NOT available (and never in CDP mode, where the real browser already has a
 # genuine fingerprint).
@@ -401,7 +406,11 @@ def acquire_profile_lock(user_data_dir: str | os.PathLike[str]) -> ProfileDirect
 
     with _PROFILE_LOCK_GUARD:
         if profile_dir in _ACTIVE_PROFILE_DIRS:
-            raise RuntimeError(f"Browser profile directory is already in use by another session: {profile_dir}")
+            raise ProfileInUseError(
+                f"Browser profile directory is already in use by another session: {profile_dir}. "
+                "Use a different user-data-dir for parallel runs, or pass user_data_dir=None "
+                "to use a temporary profile."
+            )
         handle = open(lock_path, "a+b")
         try:
             if sys.platform == "win32":
@@ -419,8 +428,10 @@ def acquire_profile_lock(user_data_dir: str | os.PathLike[str]) -> ProfileDirect
                 fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as error:
             handle.close()
-            raise RuntimeError(
-                f"Browser profile directory is already in use by another process: {profile_dir}"
+            raise ProfileInUseError(
+                f"Browser profile directory is already in use by another process: {profile_dir}. "
+                "Use a different user-data-dir for parallel runs, or pass user_data_dir=None "
+                "to use a temporary profile."
             ) from error
         _ACTIVE_PROFILE_DIRS.add(profile_dir)
         return ProfileDirectoryLock(profile_dir, handle)

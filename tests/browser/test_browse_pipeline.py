@@ -60,6 +60,44 @@ async def test_browse_passes_mute_audio_setting(monkeypatch, mute_audio, expecte
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("browse_kwargs", "env_profile", "expected_profile"),
+    [
+        ({}, "/tmp/env-profile", "/tmp/env-profile"),
+        ({}, None, "~/.cache/lexoid/browser-profile"),
+        (
+            {"user_data_dir": "/tmp/explicit-profile"},
+            "/tmp/env-profile",
+            "/tmp/explicit-profile",
+        ),
+        ({"user_data_dir": None}, "/tmp/env-profile", None),
+    ],
+)
+async def test_browse_profile_directory_precedence(monkeypatch, browse_kwargs, env_profile, expected_profile):
+    from lexoid import api
+
+    task = BrowseTask(
+        seed_urls=["https://example.com/"],
+        subject="Inspect the page",
+        allowed_domains=["example.com"],
+    )
+    captured = {}
+
+    async def fake_run_task(task, **kwargs):
+        captured.update(kwargs)
+        return "result"
+
+    if env_profile is None:
+        monkeypatch.delenv("BROWSE_GHOST_PROFILE_DIR", raising=False)
+    else:
+        monkeypatch.setenv("BROWSE_GHOST_PROFILE_DIR", env_profile)
+    monkeypatch.setattr(api, "run_task", fake_run_task)
+
+    assert await api.browse(task, **browse_kwargs) == "result"
+    assert captured["user_data_dir"] == expected_profile
+
+
+@pytest.mark.asyncio
 async def test_browse_passes_configured_default_search_url_to_planner(monkeypatch):
     from lexoid import api
     from lexoid.core.browse.schemas import BrowseUsage
@@ -349,6 +387,28 @@ async def test_run_task_passes_headless_setting_to_browser_config():
     assert seen_configs[0].headless is False
     assert seen_configs[0].user_data_dir == "/tmp/dedicated-lexoid-profile"
     assert seen_configs[0].channel == "chrome"
+
+
+@pytest.mark.asyncio
+async def test_run_task_none_profile_bypasses_profile_environment_variable(monkeypatch):
+    from lexoid.core.browse import orchestrator
+
+    monkeypatch.setenv("BROWSE_GHOST_PROFILE_DIR", "/tmp/env-profile")
+    seen_configs = []
+
+    def fetcher(url, config):
+        seen_configs.append(config)
+        return "<html>captured evidence</html>", {"input": 0, "output": 0, "total": 0}
+
+    task = BrowseTask(
+        seed_urls=["https://tmsearch.uspto.gov/"],
+        subject="Arash Samadani",
+        allowed_domains=["tmsearch.uspto.gov"],
+    )
+
+    await orchestrator.run_task(task, user_data_dir=None, html_fetcher=fetcher)
+
+    assert seen_configs[0].user_data_dir is None
 
 
 @pytest.mark.asyncio

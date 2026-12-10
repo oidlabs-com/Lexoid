@@ -147,13 +147,17 @@ Options:
 * ``--model, -m``: Default LLM model for all browse roles.
 * ``--model-config``: Path to a JSON file with per-role models, reasoning, and options (see example above). Unknown keys are rejected. Cannot be combined with ``--model``.
 * ``--cdp-url``: Attach to an existing browser over Chrome DevTools Protocol.
-* ``--user-data-dir``: Dedicated persistent browser profile directory.
+* ``--user-data-dir``: Persistent browser profile directory (default:
+  ``~/.cache/lexoid/browser-profile``; overridden by
+  ``BROWSE_GHOST_PROFILE_DIR`` when set).
 
 Use ``--cdp-url`` for tasks that need an already-open visible browser, an
 existing signed-in session, or visible human verification. Use ``--headed``
 without CDP for an isolated visible run, or omit ``--headed`` for the default
-headless run. For these local launches, pass ``--user-data-dir`` to
-``lexoid browse`` to preserve cookies and sessions across runs.
+headless run. Local launches use the default profile above, preserving cookies
+and sessions across runs. Set ``BROWSE_GHOST_PROFILE_DIR`` or pass
+``--user-data-dir`` to choose another profile. A profile can only be used by
+one run at a time; parallel runs must use different profile directories.
 
 For CDP, pass ``--user-data-dir`` to **Chrome or Chromium** when you start it.
 Then pass ``--cdp-url`` in a second terminal. `browse` uses the

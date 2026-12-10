@@ -3,6 +3,7 @@
 import json
 
 import pytest
+
 from lexoid.core.browse import session as browse_session
 from lexoid.core.browse.schemas import (
     BrowseErrorCode,
@@ -56,9 +57,7 @@ class _FakePlaywright:
 
 @pytest.mark.asyncio
 async def test_cdp_session_teardown_does_not_close_attached_browser():
-    session = GhostBrowserSession(
-        GhostConfig.from_kwargs({"cdp_url": "http://localhost:9222"})
-    )
+    session = GhostBrowserSession(GhostConfig.from_kwargs({"cdp_url": "http://localhost:9222"}))
     browser = _FakeBrowser()
     playwright = _FakePlaywright()
     session._browser = browser
@@ -136,9 +135,7 @@ async def test_text_wait_filters_visible_matches_before_first_and_does_not_settl
     monkeypatch.setattr(page, "get_by_text", get_by_text, raising=False)
     monkeypatch.setattr(session, "_settle_page", settle)
     snapshot = await session.snapshot(tab_id)
-    result = await session.execute(
-        BrowserAction(kind="wait", text="Skip", snapshot_id=snapshot.snapshot_id)
-    )
+    result = await session.execute(BrowserAction(kind="wait", text="Skip", snapshot_id=snapshot.snapshot_id))
     assert result.success
     assert queries == [
         ("Skip", False),
@@ -158,9 +155,7 @@ async def test_text_wait_filters_visible_matches_before_first_and_does_not_settl
         ("hang", "timeout", "did not return"),
     ],
 )
-async def test_settle_is_bounded_and_reports_status(
-    monkeypatch, outcome, expected, log_fragment
-):
+async def test_settle_is_bounded_and_reports_status(monkeypatch, outcome, expected, log_fragment):
     session = GhostBrowserSession(GhostConfig.from_kwargs({"timeout_ms": 60_000}))
     monkeypatch.setattr(session, "_settle_max_wait_ms", 10)
     monkeypatch.setattr(browse_session, "_SETTLE_GRACE_S", 0.05)
@@ -206,8 +201,7 @@ async def test_content_retries_after_patchright_navigation_race(monkeypatch):
 
     monkeypatch.setattr(session, "_settle_page", settle)
     error = patchright_api.Error(
-        "Page.content: Unable to retrieve content because the page is navigating "
-        "and changing the content."
+        "Page.content: Unable to retrieve content because the page is navigating and changing the content."
     )
     page = _FakeNavigatingPage(error, failures=1)
     session._owned_pages["tab-1"] = page
@@ -310,7 +304,7 @@ class _FakeNextControl:
 
     async def get_attribute(self, name: str) -> None:
         assert name == "aria-disabled"
-        return None
+        return
 
     async def scroll_into_view_if_needed(self) -> None:
         self.scrolled = True
@@ -368,9 +362,7 @@ async def test_pagination_skips_hidden_next_control():
     session = GhostBrowserSession(GhostConfig.from_kwargs(True))
     hidden_control = _FakeNextControl(visible=False)
     visible_control = _FakeNextControl(visible=True)
-    session._owned_pages["tab-1"] = _FakePaginationPage(
-        [hidden_control, visible_control]
-    )
+    session._owned_pages["tab-1"] = _FakePaginationPage([hidden_control, visible_control])
     session._revisions["tab-1"] = 0
 
     advanced = await session.advance_to_next_result_page("tab-1")
@@ -505,20 +497,18 @@ class _FakeSnapshotLocator:
 class _ExtremeGeometryLocator(_FakeSnapshotLocator):
     async def evaluate_all(self, script: str) -> list[dict[str, object]]:
         entries = await super().evaluate_all(script)
-        entries.append(
-            {
-                "index": 2,
-                "role": "button",
-                "name": "Offscreen control",
-                "tag": "button",
-                "bbox_x": -9_999_983,
-                "bbox_y": -9_999_951,
-                "bbox_width": 120,
-                "bbox_height": 32,
-                "visible": True,
-                "enabled": True,
-            }
-        )
+        entries.append({
+            "index": 2,
+            "role": "button",
+            "name": "Offscreen control",
+            "tag": "button",
+            "bbox_x": -9_999_983,
+            "bbox_y": -9_999_951,
+            "bbox_width": 120,
+            "bbox_height": 32,
+            "visible": True,
+            "enabled": True,
+        })
         return entries
 
 
@@ -646,9 +636,7 @@ async def test_snapshot_excludes_hidden_controls_and_executes_captured_handle():
     session._revisions["tab-1"] = 0
 
     snapshot = await session.snapshot("tab-1")
-    result = await session.execute(
-        BrowserAction(kind="click", snapshot_id=snapshot.snapshot_id, ref="e1")
-    )
+    result = await session.execute(BrowserAction(kind="click", snapshot_id=snapshot.snapshot_id, ref="e1"))
 
     assert [element.ref for element in snapshot.elements] == ["e1"]
     assert snapshot.elements[0].bbox_x == 24
@@ -694,9 +682,7 @@ async def test_snapshot_falls_back_to_indexed_handles_when_dom_changes(monkeypat
 
     monkeypatch.setattr(_FakeSnapshotLocator, "element_handles", changed_handles)
     snapshot = await session.snapshot("tab-1")
-    result = await session.execute(
-        BrowserAction(kind="click", snapshot_id=snapshot.snapshot_id, ref="e1")
-    )
+    result = await session.execute(BrowserAction(kind="click", snapshot_id=snapshot.snapshot_id, ref="e1"))
 
     assert [element.ref for element in snapshot.elements] == ["e1"]
     assert result.success is True
@@ -723,9 +709,7 @@ async def test_element_actions_fail_fast_and_history_waits_for_dom(monkeypatch):
 
     for kind in ("click", "back", "refresh"):
         snapshot = await session.snapshot("tab-1")
-        result = await session.execute(
-            BrowserAction(kind=kind, snapshot_id=snapshot.snapshot_id, ref="e1")
-        )
+        result = await session.execute(BrowserAction(kind=kind, snapshot_id=snapshot.snapshot_id, ref="e1"))
         assert result.success is True
 
     timeout = session._config.timeout_ms
@@ -744,9 +728,7 @@ async def test_click_travels_to_jittered_point_and_holds_button():
     session._revisions["tab-1"] = 0
     snapshot = await session.snapshot("tab-1")
 
-    await session.execute(
-        BrowserAction(kind="click", snapshot_id=snapshot.snapshot_id, ref="e1")
-    )
+    await session.execute(BrowserAction(kind="click", snapshot_id=snapshot.snapshot_id, ref="e1"))
 
     options = page.handles[1].click_kwargs
     low_steps, high_steps = browse_session._POINTER_STEPS
@@ -773,9 +755,7 @@ async def test_click_travels_to_jittered_point_and_holds_button():
         ),
     ],
 )
-async def test_type_clicks_clears_existing_value_and_types_per_key(
-    existing, expected_events
-):
+async def test_type_clicks_clears_existing_value_and_types_per_key(existing, expected_events):
     session = GhostBrowserSession(GhostConfig.from_kwargs(True))
     page = _FakeSnapshotPage()
     page.handles[1].value = existing
@@ -784,11 +764,7 @@ async def test_type_clicks_clears_existing_value_and_types_per_key(
     session._revisions["tab-1"] = 0
     snapshot = await session.snapshot("tab-1")
 
-    result = await session.execute(
-        BrowserAction(
-            kind="type", snapshot_id=snapshot.snapshot_id, ref="e1", text="42"
-        )
-    )
+    result = await session.execute(BrowserAction(kind="type", snapshot_id=snapshot.snapshot_id, ref="e1", text="42"))
 
     assert result.success is True
     assert page.handles[1].clicked is True
@@ -993,9 +969,7 @@ async def test_snapshot_prioritizes_modal_elements_and_captures_context_and_stat
     assert e3.checked is True
     assert e3.input_type == "checkbox"
 
-    result = await session.execute(
-        BrowserAction(kind="click", snapshot_id=snapshot.snapshot_id, ref="e4")
-    )
+    result = await session.execute(BrowserAction(kind="click", snapshot_id=snapshot.snapshot_id, ref="e4"))
     assert result.success is True
     assert page.handles[0].clicked is False
     assert page.handles[4].clicked is True
@@ -1038,11 +1012,11 @@ class _FakeVerificationPage(_FakeSnapshotPage):
         return await super().evaluate(script, *args)
 
 
-_HCAPTCHA = (
-    "https://newassets.hcaptcha.com/captcha/v1/x/static/hcaptcha.html#frame={}&id=0"
-)
+_HCAPTCHA = "https://newassets.hcaptcha.com/captcha/v1/x/static/hcaptcha.html#frame={}&id=0"
 _RECAPTCHA = "https://www.google.com/recaptcha/api2/{}?k=key&size={}"
-_TURNSTILE = "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/turnstile/if/ov2/av0/rcv0/0/key/auto/normal"
+_TURNSTILE = (
+    "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/turnstile/if/ov2/av0/rcv0/0/key/auto/normal"
+)
 _DATADOME = "https://geo.captcha-delivery.com/captcha/?initialCid=abc"
 _PERIMETERX = "https://captcha.px-cdn.net/PXd/captcha.html"
 
@@ -1067,9 +1041,7 @@ _PERIMETERX = "https://captcha.px-cdn.net/PXd/captcha.html"
         ([_FakeFrame("https://example.com/embed")], False, None, None),
     ],
 )
-async def test_verification_challenge_reports_only_visible_unsolved_challenges(
-    frames, solved, dom_provider, expected
-):
+async def test_verification_challenge_reports_only_visible_unsolved_challenges(frames, solved, dom_provider, expected):
     session = GhostBrowserSession(GhostConfig.from_kwargs(True))
     session._owned_pages["tab-1"] = _FakeVerificationPage(frames, solved, dom_provider)
 
@@ -1125,9 +1097,7 @@ async def test_execute_crash_during_settle_returns_tab_gone():
     tab_id = session._register_page(page)
     snapshot = await session.snapshot(tab_id)
 
-    result = await session.execute(
-        BrowserAction(kind="click", snapshot_id=snapshot.snapshot_id, ref="e1")
-    )
+    result = await session.execute(BrowserAction(kind="click", snapshot_id=snapshot.snapshot_id, ref="e1"))
 
     assert result.success is False
     assert result.error_code is BrowseErrorCode.TAB_GONE
@@ -1148,9 +1118,7 @@ async def test_execute_crash_during_settle_returns_tab_gone():
         ("https://shop.example/blocked", "Blocked numbers", None),
     ],
 )
-async def test_verification_challenge_detects_perimeterx_block_page(
-    url, title, expected
-):
+async def test_verification_challenge_detects_perimeterx_block_page(url, title, expected):
     page = _FakeVerificationPage([], solved=False)
     page.url = url
 
@@ -1183,11 +1151,7 @@ async def test_select_on_editable_combobox_types_to_filter_before_choosing():
     session._revisions["tab-1"] = 0
     snapshot = await session.snapshot("tab-1")
 
-    result = await session.execute(
-        BrowserAction(
-            kind="select", snapshot_id=snapshot.snapshot_id, ref="e1", text="MX"
-        )
-    )
+    result = await session.execute(BrowserAction(kind="select", snapshot_id=snapshot.snapshot_id, ref="e1", text="MX"))
 
     assert result.success is True
     assert page.handles[1].clicked is True
@@ -1370,9 +1334,7 @@ class _FakeClickTriggersPopupHandle(_FakeSnapshotHandle):
         ),
     ],
 )
-async def test_toolset_search_discovery(
-    monkeypatch, popup, source, href, destination, admitted
-):
+async def test_toolset_search_discovery(monkeypatch, popup, source, href, destination, admitted):
     session = GhostBrowserSession(GhostConfig.from_kwargs(True))
     page = _FakePageWithPopup()
     page.url = source
@@ -1408,24 +1370,16 @@ async def test_toolset_search_discovery(
     assert response["result"]["success"] is admitted
     assert ("allrecipes.com" in task.allowed_domains) is admitted
     action_trace = next(trace for trace in traces if trace.event == "action")
-    assert action_trace.metadata.get("discovered_domain") == (
-        "allrecipes.com" if admitted else None
-    )
+    assert action_trace.metadata.get("discovered_domain") == ("allrecipes.com" if admitted else None)
     if not popup and not admitted:
         assert page.url == source
         assert not toolset.is_quarantined
         assert "restored previous page" in response["result"]["outcome"]
-        assert response["result"]["warnings"] == [
-            "Restored the allowlisted source page."
-        ]
+        assert response["result"]["warnings"] == ["Restored the allowlisted source page."]
     if admitted:
         assert not toolset.is_quarantined
-        assert action_trace.metadata["discovery_check"]["initial_domains"] == [
-            "google.com"
-        ]
-        fallback_domains = action_trace.metadata["discovery_check"][
-            "fallback_search_domains"
-        ]
+        assert action_trace.metadata["discovery_check"]["initial_domains"] == ["google.com"]
+        fallback_domains = action_trace.metadata["discovery_check"]["fallback_search_domains"]
         assert isinstance(fallback_domains, (list, tuple, set))
         assert any(domain == "bing.com" for domain in fallback_domains)
         denied = json.loads(await toolset.navigate("https://unrelated.com/"))
@@ -1438,9 +1392,7 @@ async def test_toolset_search_discovery(
             active_page = session._owned_pages[toolset.tab_id]
             assert isinstance(active_page, (_FakePageWithPopup, _FakePopupPage))
             active_page.url = destination
-            return BrowserActionResult(
-                success=True, outcome="clicked", after_url=destination
-            )
+            return BrowserActionResult(success=True, outcome="clicked", after_url=destination)
 
         monkeypatch.setattr(session, "execute", outbound_click)
         toolset._snapshot = None
@@ -1511,13 +1463,11 @@ async def test_restricted_scope_separates_provider_from_result_sources(
 
     async def link_entries(locator, script):
         entries = await original_entries(locator, script)
-        entries[1].update(
-            {
-                "tag": "a",
-                "role": "link",
-                "href": destination_url,
-            }
-        )
+        entries[1].update({
+            "tag": "a",
+            "role": "link",
+            "href": destination_url,
+        })
         return entries
 
     async def click(**kwargs):
@@ -1542,9 +1492,7 @@ async def test_restricted_scope_separates_provider_from_result_sources(
     response = json.loads(await toolset.click("e1"))
 
     assert response["result"]["success"] is allowed
-    destination_domain = (
-        destination_url.split("//", 1)[1].split("/", 1)[0].removeprefix("www.")
-    )
+    destination_domain = destination_url.split("//", 1)[1].split("/", 1)[0].removeprefix("www.")
     assert (destination_domain in task.allowed_domains) is allowed
     action_trace = next(trace for trace in traces if trace.event == "action")
     assert action_trace.metadata["discovery_check"]["source_scope"] == {
@@ -1596,9 +1544,7 @@ class _FakeAdPage:
     ],
     ids=["skippable", "no-ad", "unskippable", "not-youtube"],
 )
-async def test_skip_ad_clicks_only_a_visible_youtube_skip_button(
-    url, ad_showing, skippable, skipped
-):
+async def test_skip_ad_clicks_only_a_visible_youtube_skip_button(url, ad_showing, skippable, skipped):
     session = GhostBrowserSession(GhostConfig.from_kwargs(True))
     page = _FakeAdPage(url, ad_showing, skippable)
     tab_id = session._register_page(page)
@@ -1633,17 +1579,13 @@ async def test_observe_skips_ad_before_snapshot(monkeypatch, skipped):
 
     monkeypatch.setattr(session, "skip_ad", skip_ad)
     monkeypatch.setattr(session, "snapshot", snapshot)
-    task = BrowseTask(
-        seed_urls=[page.url], subject="Watch video", allowed_domains=["youtube.com"]
-    )
+    task = BrowseTask(seed_urls=[page.url], subject="Watch video", allowed_domains=["youtube.com"])
     toolset = BrowserToolset(session, task, tab_id, emit)
     await toolset.observe()
 
     assert calls == [("skip", tab_id), ("snapshot", tab_id)]
     actions = [trace for trace in traces if trace.event == "action"]
-    assert [trace.metadata for trace in actions] == (
-        [{"automatic_ad_skip": True}] if skipped else []
-    )
+    assert [trace.metadata for trace in actions] == ([{"automatic_ad_skip": True}] if skipped else [])
     assert toolset.action_count == int(skipped)
     assert toolset.successful_action_count == 0
 
@@ -1725,9 +1667,7 @@ async def test_open_tab_opens_only_allowlisted_url_and_switches_active_tab():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("inferred", [False, True])
 @pytest.mark.parametrize("search_enabled", [False, True])
-async def test_search_fallback_navigation_preserves_seed_provenance(
-    monkeypatch, inferred, search_enabled
-):
+async def test_search_fallback_navigation_preserves_seed_provenance(monkeypatch, inferred, search_enabled):
     seed = "https://www.google.com/" if search_enabled else "https://example.com/"
     domain = "google.com" if search_enabled else "example.com"
     session = GhostBrowserSession(GhostConfig.from_kwargs(True))
@@ -1795,9 +1735,7 @@ async def test_click_adopts_popup_and_prevents_duplicate_tabs():
     search_page.popup_to_trigger = popup1
 
     snapshot1 = await session.snapshot(search_tab_id)
-    result1 = await session.execute(
-        BrowserAction(kind="click", snapshot_id=snapshot1.snapshot_id, ref="e1")
-    )
+    result1 = await session.execute(BrowserAction(kind="click", snapshot_id=snapshot1.snapshot_id, ref="e1"))
 
     assert result1.success is True
     assert result1.opened_tab_id is not None
@@ -1813,9 +1751,7 @@ async def test_click_adopts_popup_and_prevents_duplicate_tabs():
     search_page.popup_to_trigger = popup2
 
     snapshot2 = await session.snapshot(search_tab_id)
-    result2 = await session.execute(
-        BrowserAction(kind="click", snapshot_id=snapshot2.snapshot_id, ref="e1")
-    )
+    result2 = await session.execute(BrowserAction(kind="click", snapshot_id=snapshot2.snapshot_id, ref="e1"))
 
     assert result2.success is True
     assert result2.opened_tab_id == opened_listing_tab_id
@@ -1844,9 +1780,7 @@ async def test_fragment_routed_urls_are_not_merged_as_duplicates():
     search_page.popup_to_trigger = popup1
 
     snapshot1 = await session.snapshot(search_tab_id)
-    result1 = await session.execute(
-        BrowserAction(kind="click", snapshot_id=snapshot1.snapshot_id, ref="e1")
-    )
+    result1 = await session.execute(BrowserAction(kind="click", snapshot_id=snapshot1.snapshot_id, ref="e1"))
     assert result1.success is True
     tab1_id = result1.opened_tab_id
 
@@ -1854,9 +1788,7 @@ async def test_fragment_routed_urls_are_not_merged_as_duplicates():
     search_page.popup_to_trigger = popup2
 
     snapshot2 = await session.snapshot(search_tab_id)
-    result2 = await session.execute(
-        BrowserAction(kind="click", snapshot_id=snapshot2.snapshot_id, ref="e1")
-    )
+    result2 = await session.execute(BrowserAction(kind="click", snapshot_id=snapshot2.snapshot_id, ref="e1"))
     assert result2.success is True
     tab2_id = result2.opened_tab_id
     assert tab2_id != tab1_id
@@ -1901,9 +1833,7 @@ async def test_popup_from_other_tab_not_consumed_by_unrelated_tab_action():
     # Now execute an action on tab2 that does not trigger a popup
     page2.popup_to_trigger = None
     snapshot2 = await session.snapshot(tab2_id)
-    result2 = await session.execute(
-        BrowserAction(kind="click", snapshot_id=snapshot2.snapshot_id, ref="e1")
-    )
+    result2 = await session.execute(BrowserAction(kind="click", snapshot_id=snapshot2.snapshot_id, ref="e1"))
     assert result2.success is True
     # result2 should NOT have consumed tab1's popup
     assert result2.opened_tab_id is None
@@ -1998,9 +1928,7 @@ async def test_browser_toolset_blocks_off_domain_popup():
 
 
 @pytest.mark.asyncio
-async def test_persistent_session_reuses_initial_tab_and_releases_profile_lock(
-    tmp_path, monkeypatch
-):
+async def test_persistent_session_reuses_initial_tab_and_releases_profile_lock(tmp_path, monkeypatch):
     profile_dir = tmp_path / "persistent-profile"
     launched_kwargs: dict[str, object] = {}
 
@@ -2061,12 +1989,10 @@ async def test_persistent_session_reuses_initial_tab_and_releases_profile_lock(
         lambda cfg: (_FakePlaywrightFactory, True),
     )
 
-    cfg = GhostConfig.from_kwargs(
-        {"headless": False, "user_data_dir": str(profile_dir)}
-    )
+    cfg = GhostConfig.from_kwargs({"headless": False, "user_data_dir": str(profile_dir)})
     async with GhostBrowserSession(cfg) as session:
         # While active, a second session cannot share the same profile directory.
-        with pytest.raises(RuntimeError, match="already in use"):
+        with pytest.raises(RuntimeError, match="already in use.*user_data_dir"):
             async with GhostBrowserSession(cfg):
                 pass
         first_tab = await session.open_page("https://example.com/start")

@@ -168,7 +168,7 @@ parse_chunk
 browse (Preview)
 ^^^^^^^^^^^^^^^^^
 
-.. py:function:: lexoid.api.browse(query: Union[str, BrowseTask], *, model_config: Union[str, BrowseModelConfig, dict, None] = None, cdp_url: Optional[str] = None, user_data_dir: Optional[str] = None, headless: bool = True, limits: Optional[BrowseLimits] = None, event_listener: Optional[BrowseEventListener] = None, on_verification_required: Optional[VerificationHandler] = None) -> BrowseResult
+.. py:function:: lexoid.api.browse(query: Union[str, BrowseTask], *, model_config: Union[str, BrowseModelConfig, dict, None] = None, cdp_url: Optional[str] = None, user_data_dir: Optional[str] = "~/.cache/lexoid/browser-profile", headless: bool = True, limits: Optional[BrowseLimits] = None, event_listener: Optional[BrowseEventListener] = None, on_verification_required: Optional[VerificationHandler] = None) -> BrowseResult
 
    Execute a goal-driven browser research or non-binding form task.
 
@@ -202,12 +202,14 @@ browse (Preview)
    :param query: Natural language prompt specifying goal, seed URL/service, and constraints, or a pre-planned :class:`~lexoid.core.browse.schemas.BrowseTask`.
    :param model_config: Model mapping or model name. Can be a single model string (applied to all roles), a dictionary, or a :class:`~lexoid.core.browse.schemas.BrowseModelConfig` overriding individual roles (``planner``, ``navigator``, ``assessor``, ``extractor``, ``synthesizer``) and their reasoning parameters.
    :param cdp_url: Chrome DevTools Protocol endpoint (e.g. ``"http://127.0.0.1:9222"``) to connect to an existing Chrome or Chromium session launched with ``--remote-debugging-port=9222`` and a dedicated ``--user-data-dir``. macOS and Linux launch examples are in :doc:`cli`.
-   :param user_data_dir: Dedicated persistent profile directory for a locally
-        launched browser, so cookies and sessions carry over between runs. If
-        omitted, ``BROWSE_GHOST_PROFILE_DIR`` is used when set; otherwise Lexoid
-        launches a fresh, non-persistent browser context. With ``cdp_url``, the
-        attached browser's profile is used instead. Do not use your everyday
-        Chrome profile (recommended).
+   :param user_data_dir: Persistent profile directory for a locally launched
+        browser. Defaults to ``~/.cache/lexoid/browser-profile``;
+        ``BROWSE_GHOST_PROFILE_DIR`` overrides this default. Pass ``None`` to
+        use a fresh, non-persistent context, or a different directory to keep
+        profiles isolated. A persistent profile can be used by only one run at
+        a time; parallel runs need different directories or ``None``. With
+        ``cdp_url``, the attached browser's profile is used instead. Do not use
+        your everyday Browser profile.
    :param headless: Run the browser in headless mode (default ``True``).
    :param limits: Resource constraints. ``max_steps`` caps browser actions across
       the task (default 50); ``max_steps_per_run`` caps actions in each navigator
